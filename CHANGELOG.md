@@ -1,5 +1,16 @@
 # Changelog
 
+## Tuya Recordings v0.4.13 (2026-11-29)
+
+- Improve SD catalog discovery, playback with audio, and seeking across recording fragments for more Tuya and Smart Life cameras.
+- Show Person detection at reported notification times that fall inside SD recordings. Preserve camera-provided AI detections separately. Notification history does not block the recordings panel.
+- Add timeline zoom, grouped detection markers, previous and next person controls, and a player aligned with the timeline.
+- Improve Media Sync backfill and continue syncing other cameras if one camera is unavailable or a recording fails.
+- Add local retention and deletion controls, including Allow download again. These controls do not delete recordings from the camera's SD card.
+- Save the full camera order per account, and retain known recordings when a camera is offline or not responding.
+
+Thanks to @barrysbn and @ArnolddeBolster for testing and reporting camera-specific issues.
+
 ## Tuya Recordings v0.4.13-42 (2026-11-15)
 
 ### Camera Ordering
