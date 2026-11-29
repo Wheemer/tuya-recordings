@@ -23,6 +23,7 @@ from .native_gateway import NativeAppGatewayClient
 from .native_media_crypto import NativeMediaSecretStore
 from .native_provider import NativeAppCameraConfigProvider
 from .native_relay_runtime import NativeRelayRuntimePool
+from .notification_history import person_history
 
 CONF_NATIVE_APP_CALL = "_native_app_call"
 
@@ -90,7 +91,8 @@ def build_recordings_backend(
             session_config=provider.session_config,
             open_session=runtime_pool.session,
             close=close_backend,
-        )
+        ),
+        person_notification_times=person_history(app_call),
     )
 
 

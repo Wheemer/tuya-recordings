@@ -6,11 +6,12 @@ import base64
 import json
 import struct
 import calendar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any
 
 from .native_v4 import (
+    NativeCameraEvent,
     NativeV4AIDetection,
     NativeV4CatalogPage,
     NativeV4Error,
@@ -374,7 +375,7 @@ def encode_playback_stop(*, stream_id: int, channel: int, audio_request_id: int 
 
 
 def decode_catalog_reply(
-    command: NativeSimpleCommand, *, request_id: int, version: int = 0
+    command: NativeSimpleCommand, *, request_id: int, version: int = 0, day: date | None = None
 ) -> NativeV4CatalogPage:
     """Decode GetRecordFragmentsByDay as emitted by the Smart Life SDK."""
     if version not in (0, 1, 2):
@@ -392,6 +393,8 @@ def decode_catalog_reply(
             raise NativeSimpleError("Catalog response is not valid JSON") from err
         return _catalog_page_from_json(value, request_id=request_id)
     if version == 2:
+        if len(command.payload) >= 28 and command.payload[28:29] in (b"{", b"["):
+            return _native_event_json_page(command.payload, request_id=request_id, expected_day=day)
         return _catalog_page_from_v3_binary(command.payload, request_id=request_id)
     if version == 1:
         return _catalog_page_from_v2_binary(command.payload, request_id=request_id)
@@ -399,7 +402,7 @@ def decode_catalog_reply(
 
 
 def decode_event_catalog_reply(
-    command: NativeSimpleCommand, *, request_id: int, v2: bool = False
+    command: NativeSimpleCommand, *, request_id: int, v2: bool = False, day: date | None = None
 ) -> NativeV4CatalogPage:
     """Decode the APK's legacy binary or V2 JSON event catalog."""
     if command.request_id != request_id or command.control != 1:
@@ -412,13 +415,31 @@ def decode_event_catalog_reply(
             raise NativeSimpleError("Event catalog response is not valid JSON") from err
         return _catalog_page_from_json(value, request_id=request_id)
     if v2:
-        raise NativeSimpleError(
-            "V2 event catalog response is not JSON "
-            f"(bytes={len(command.payload)}, prefix={command.payload[:16].hex()})"
-        )
+        return _native_event_json_page(command.payload, request_id=request_id, expected_day=day)
     return _event_catalog_page_from_v1_binary(
         command.payload, request_id=request_id
     )
+
+
+def _native_event_json_page(payload, *, request_id, expected_day=None):
+    # ThingRecordFragmentCallBack::onResponseEventV2: channel/year/month/day,
+    # total_page, zero-based page, json_len followed by exactly that JSON body.
+    if len(payload) < 28:
+        raise NativeSimpleError("V2 event catalog response has a truncated JSON header")
+    channel, year, month, day, total_pages, page, length = struct.unpack_from("<7I", payload)
+    if channel != 0 or length != len(payload) - 28 or total_pages > 1024 or page >= max(1, total_pages):
+        raise NativeSimpleError("V2 event catalog JSON header is invalid")
+    try:
+        reply_day = date(year, month, day)
+        if expected_day is not None and reply_day != expected_day:
+            raise ValueError("Event catalog response belongs to a different day")
+        value = json.loads(payload[28:].rstrip(b"\0")) if length else []
+    except (ValueError, UnicodeDecodeError) as error:
+        raise NativeSimpleError("V2 event catalog JSON body is invalid") from error
+    result = _catalog_page_from_json(value, request_id=request_id)
+    if result.total_files != len(result.items):
+        raise NativeSimpleError("V2 event catalog JSON count does not match its page")
+    return replace(result, page=page + 1, total_pages=max(1, total_pages))
 
 
 def decode_thumbnail_reply(
@@ -467,12 +488,17 @@ def _catalog_page_from_json(value: Any, *, request_id: int) -> NativeV4CatalogPa
         raw_items = value.get("items")
         if not isinstance(raw_items, list):
             raw_items = value.get("data")
+        if not isinstance(raw_items, list):
+            raw_items = value.get("videos_arr")
     else:
         raw_items = None
     if not isinstance(raw_items, list):
         raise NativeSimpleError("Catalog response has no recording list")
     items = tuple(_recording(item) for item in raw_items)
-    return NativeV4CatalogPage(request_id, 0, "", 1, len(items), 1, items)
+    total = value.get("videos_cnt", len(items)) if isinstance(value, dict) else len(items)
+    if type(total) is not int or total < len(items) or total > _MAX_CATALOG_ITEMS:
+        raise NativeSimpleError("Catalog total recording count is invalid")
+    return NativeV4CatalogPage(request_id, 0, "", 1, total, 1, items)
 
 
 def _catalog_page_from_v1_binary(
@@ -543,7 +569,7 @@ def _event_catalog_page_from_v1_binary(
     beside each event; the compact layout contains the same event boundaries
     without that name. ``DownloadPlayBackImage`` uses those boundaries.
     """
-    if len(payload) < _EVENT_CATALOG_EXT_ITEMS_OFFSET:
+    if len(payload) < _EVENT_CATALOG_SIMPLE_ITEMS_OFFSET:
         raise NativeSimpleError(
             "Event catalog response has an invalid legacy binary layout"
         )
@@ -552,9 +578,8 @@ def _event_catalog_page_from_v1_binary(
     )
     candidates: list[tuple[NativeV4Recording, ...]] = []
 
-    (extended_count,) = struct.unpack_from(
-        "<I", payload, _EVENT_CATALOG_EXT_COUNT_OFFSET
-    )
+    extended_count = (struct.unpack_from("<I", payload, _EVENT_CATALOG_EXT_COUNT_OFFSET)[0]
+                      if len(payload) >= _EVENT_CATALOG_EXT_ITEMS_OFFSET else _MAX_CATALOG_ITEMS + 1)
     extended_end = (
         _EVENT_CATALOG_EXT_ITEMS_OFFSET
         + extended_count * _EVENT_CATALOG_EXT_ENTRY.size
@@ -792,16 +817,38 @@ def _recording(value: Any) -> NativeV4Recording:
             raise NativeSimpleError("Catalog AI detection fields are invalid") from err
 
     return NativeV4Recording(
-        start_time=integer("startTime", "start_time"),
-        end_time=integer("endTime", "end_time"),
-        event_type=integer("eventType", "event_type", default=0),
+        start_time=integer("startTime", "start_time", "st"),
+        end_time=integer("endTime", "end_time", "ed"),
+        event_type=integer("eventType", "event_type", "type", default=0),
         event_types=tuple(raw_event_types),
-        video_type=integer("videoType", "video_type", default=0),
-        encrypt=integer("encrypt", default=0),
-        uuid=text("uuid"),
-        encrypt_md5=text("encryptMD5", "encrypt_md5"),
+        video_type=integer("videoType", "video_type", "vt", default=0),
+        encrypt=integer("encrypt", "en", default=0),
+        uuid=text("uuid", "ud", "uid"),
+        encrypt_md5=text("encryptMD5", "encrypt_md5", "kh", "khash"),
         ai_detections=tuple(ai_detections),
+        camera_events=_camera_events(value),
     ).validate()
+
+
+def _camera_events(value):
+    events = next((value[key] for key in ("ev", "events", "cameraEvents") if key in value), [])
+    if not isinstance(events, list) or len(events) > _MAX_CATALOG_ITEMS:
+        raise NativeSimpleError("Native camera events are invalid")
+    result = []
+    for event in events:
+        if not isinstance(event, dict):
+            raise NativeSimpleError("Native camera event is not an object")
+        timestamp = event.get("tm", event.get("time"))
+        types = event.get("ty", event.get("eventTypeArr", event.get("eventTypes")))
+        if type(types) is int:
+            types = [types]
+        if type(timestamp) is not int or not isinstance(types, list):
+            raise NativeSimpleError("Native camera event timestamp/types are invalid")
+        try:
+            result.append(NativeCameraEvent(timestamp, tuple(types)).validate())
+        except NativeV4Error as error:
+            raise NativeSimpleError("Native camera event fields are invalid") from error
+    return tuple(result)
 
 
 def _command(

@@ -649,7 +649,7 @@ class Playback:
         self.thumbnails = []
         self.connect_modes = []
 
-    async def connect(self, *, media=True, allow_wake=False):
+    async def connect(self, *, media=True, allow_wake=False, retry_offer=False):
         self.connected = True
         self.connect_modes.append(media)
 
@@ -695,7 +695,8 @@ class Playback:
 
     async def query_event_recordings(self, day):
         self.event_queries.append(day)
-        return await self.query_recordings(day)
+        from custom_components.tuya_recordings.lib.native_v4 import NativeV4CatalogPage, NativeV4Recording
+        return NativeV4CatalogPage(2, 0, "", 1, 1, 1, (NativeV4Recording(100, 110, event_type=2),))
 
     async def download_thumbnail(self, *, start, end):
         self.thumbnails.append((start, end))
@@ -1532,6 +1533,8 @@ def test_worker_discards_failed_connection_before_next_request():
 
 
 def test_runs_one_bounded_catalog_transaction():
+    from custom_components.tuya_recordings.lib.commands import on_demand_offer_retries
+
     playback = Playback()
     session = NativeRelayRuntimeSession(
         camera_config(),
@@ -1540,7 +1543,8 @@ def test_runs_one_bounded_catalog_transaction():
         clock=lambda: 1000.0,
     )
 
-    recordings = session.recordings_for_day(date(2026, 9, 17))
+    with on_demand_offer_retries():
+        recordings = session.recordings_for_day(date(2026, 9, 17))
 
     assert recordings == [
         {
@@ -1551,10 +1555,12 @@ def test_runs_one_bounded_catalog_transaction():
             "encrypt": 0,
             "uuid": "",
             "encrypt_md5": "",
+            "cameraEvents": [{"time": 100, "eventTypes": [2], "endTime": 110}],
+            "event_catalog_status": "received",
         }
     ]
     assert playback.query == date(2026, 9, 17)
-    assert playback.event_queries == []
+    assert playback.event_queries == [date(2026, 9, 17)]
     assert playback.closed is True
 
 

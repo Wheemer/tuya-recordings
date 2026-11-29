@@ -226,6 +226,7 @@ class ApkNativeRecordingBackend:
         self,
         provider: NativeCameraSessionProvider,
         *,
+        person_notification_times=None,
         muxer_factory: Callable[[Path], NativePlaybackMuxer] = NativePlaybackMuxer,
         stream_muxer_factory: Callable[[Callable[[bytes], None]], NativePlaybackBrowserStreamMuxer] = NativePlaybackBrowserStreamMuxer,
         interactive_muxer_factory: Callable[
@@ -234,6 +235,7 @@ class ApkNativeRecordingBackend:
         thumbnail_extractor_factory: Callable[[Path], NativePlaybackThumbnailExtractor] = NativePlaybackThumbnailExtractor,
     ) -> None:
         self._provider = provider
+        self.person_notification_times = person_notification_times
         self._muxer_factory = muxer_factory
         self._stream_muxer_factory = stream_muxer_factory
         self._interactive_muxer_factory = interactive_muxer_factory

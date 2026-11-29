@@ -91,6 +91,26 @@ class NativeV4AIDetection:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeCameraEvent:
+    """A native event's explicit camera time and event IDs, without invented duration."""
+
+    timestamp: int
+    event_types: tuple[int, ...]
+
+    def validate(self):
+        _integer("camera_event.timestamp", self.timestamp, 0x7FFFFFFFFFFFFFFF)
+        if not isinstance(self.event_types, tuple) or len(self.event_types) > 64:
+            raise NativeV4Error("Camera event types are invalid")
+        for value in self.event_types:
+            _integer("camera_event.type", value, 0x7FFFFFFF)
+        return self
+
+    def as_catalog_item(self):
+        self.validate()
+        return {"time": self.timestamp, "eventTypes": list(self.event_types)}
+
+
+@dataclass(frozen=True, slots=True)
 class NativeV4Recording:
     """One ``Record`` item registered by the camera SDK."""
 
@@ -103,6 +123,7 @@ class NativeV4Recording:
     encrypt_md5: str = ""
     event_types: tuple[int, ...] = ()
     ai_detections: tuple[NativeV4AIDetection, ...] = ()
+    camera_events: tuple[NativeCameraEvent, ...] = ()
 
     def validate(self) -> NativeV4Recording:
         _integer("start_time", self.start_time, 0x7FFFFFFFFFFFFFFF)
@@ -125,6 +146,12 @@ class NativeV4Recording:
             if not isinstance(detection, NativeV4AIDetection):
                 raise NativeV4Error("ai_detections is invalid")
             detection.validate()
+        if not isinstance(self.camera_events, tuple):
+            raise NativeV4Error("camera_events is invalid")
+        for event in self.camera_events:
+            if not isinstance(event, NativeCameraEvent):
+                raise NativeV4Error("camera_events is invalid")
+            event.validate()
         for name, value in (("uuid", self.uuid), ("encrypt_md5", self.encrypt_md5)):
             if not isinstance(value, str) or "\0" in value:
                 raise NativeV4Error(f"{name} is invalid")
@@ -147,6 +174,8 @@ class NativeV4Recording:
             recording["aiDetectList"] = [
                 detection.as_catalog_item() for detection in self.ai_detections
             ]
+        if self.camera_events:
+            recording["cameraEvents"] = [event.as_catalog_item() for event in self.camera_events]
         return recording
 
 

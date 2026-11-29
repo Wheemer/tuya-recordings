@@ -251,6 +251,7 @@ class NativeAppGatewayClient:
         inventory: list[dict[str, Any]] = []
         home_rows: dict[int, list[dict[str, Any]]] = {}
         camera_details: dict[str, tuple[int, dict[str, Any]]] = {}
+        playback_event_maps: dict[str, list[int]] = {}
         seen: set[int] = set()
         for home in homes:
             if not isinstance(home, dict) or type(home.get("gid")) is not int:
@@ -312,6 +313,16 @@ class NativeAppGatewayClient:
                         row["sdStatusLanErrorRoute"] = route
                 inventory.append(row)
                 if is_camera_inventory_record(row["category"], row["name"], product_id):
+                    if event_ids := _playback_event_ids(device):
+                        if event_ids not in playback_event_maps:
+                            try:
+                                definitions = self.call(
+                                    "thing.m.playback.event.list", "1.0", {"eventIds": event_ids}, app_session, {},
+                                )
+                            except NativeGatewayError:
+                                definitions = None
+                            playback_event_maps[event_ids] = _person_playback_event_ids(definitions)
+                        row["personPlaybackEventIds"] = playback_event_maps[event_ids]
                     if product_id:
                         home_rows.setdefault(gid, []).append(row)
                     if refresh_protocols:
@@ -681,6 +692,38 @@ def _product_schema(product: dict[str, Any]) -> list[dict[str, Any]]:
     except ValueError:
         return []
     return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+def _playback_event_ids(device: dict[str, Any]) -> str:
+    dps = device.get("dps")
+    if not isinstance(dps, dict):
+        return ""
+    value = dps.get("recoding_event_list")
+    if not value:
+        for key in ("productBean", "productRefBean"):
+            product = device.get(key)
+            if not isinstance(product, dict):
+                continue
+            for entry in _product_schema(product):
+                if entry.get("code") == "recoding_event_list":
+                    value = dps.get(str(entry.get("id")))
+                    break
+            if value:
+                break
+    return value if isinstance(value, str) and 0 < len(value.strip()) <= 4096 else ""
+
+
+def _person_playback_event_ids(definitions: Any) -> list[int]:
+    return sorted({
+        row["eventId"] for row in definitions
+        if isinstance(row, dict) and type(row.get("eventId")) is int and row["eventId"] > 0
+        and any(
+            isinstance(value, str) and value.strip().lower().replace("_", " ") in {
+                "person", "human", "person detection", "human detection",
+            }
+            for value in (row.get("value"), row.get("desc"))
+        )
+    }) if isinstance(definitions, list) else []
 
 
 def _sd_status_mqtt_dp(device: dict[str, Any]) -> str:

@@ -212,6 +212,7 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
             for available in months.values():
                 if isinstance(available, list):
                     dates.update(value for value in available if isinstance(value, str))
+        ai_detections = list({(item["start"], item.get("end"), item["ai_code"]): item for item in ai_detections}.values())
         cameras.append(
             {
                 "dev_id": dev_id,
@@ -246,9 +247,9 @@ def _native_ai_detections(
     """Project only exact AI intervals returned in the camera SD catalog."""
     if not isinstance(raw, dict):
         return []
-    values = raw.get("aiDetectList")
+    values = raw.get("aiDetectList", [])
     if not isinstance(values, list):
-        return []
+        values = []
     detections: list[dict[str, Any]] = []
     for value in values:
         if not isinstance(value, dict):
@@ -276,6 +277,26 @@ def _native_ai_detections(
                 "ai_code_icon": icon,
             }
         )
+    events = raw.get("cameraEvents", [])
+    person_ids = raw.get("person_event_ids")
+    person_ids = {value for value in person_ids if type(value) is int} if isinstance(person_ids, list) else set()
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict):
+            continue
+        start, end = event.get("time"), event.get("endTime")
+        types = event.get("eventTypes")
+        if type(start) is not int or not recording_start <= start < recording_end or not isinstance(types, list):
+            continue
+        if end is not None and (type(end) is not int or not start < end <= recording_end):
+            continue
+        for event_type in types:
+            if type(event_type) is not int or event_type <= 0:
+                continue
+            code = "person" if event_type in person_ids else f"camera_event_{event_type}"
+            detection = {"start": start, "ai_code": code, "ai_code_icon": ""}
+            if end is not None:
+                detection["end"] = end
+            detections.append(detection)
     return detections
 
 
@@ -541,6 +562,19 @@ def _clip_title(start: int, end: int) -> str:
     return f"{datetime.fromtimestamp(start):%H:%M:%S} - {datetime.fromtimestamp(end):%H:%M:%S}"
 
 
+def _add_notification_markers(camera, lookup, start, end):
+    detections = camera["ai_detections"]
+    ranges = [(item["start"], item["end"]) for item in camera["recording_ranges"]
+              if item["start"] < end and item["end"] > start]
+    if not ranges:
+        return
+    known = {item["start"] for item in detections if item["ai_code"] == "person"}
+    for stamp in lookup(camera["dev_id"], start, end):
+        if stamp not in known and any(left <= stamp < right for left, right in ranges):
+            detections.append({"start": stamp, "ai_code": "person", "ai_code_icon": ""})
+            known.add(stamp)
+
+
 class TuyaRecordingsPanelDataView(http.HomeAssistantView):
     """Serve cache-backed data for the Tuya Recordings panel."""
 
@@ -550,6 +584,8 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self._catalog_refresh_tasks: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+        self._notification_refresh_task: asyncio.Task[None] | None = None
+        self._notification_markers: dict[tuple, tuple[float, tuple[int, ...]]] = {}
 
     async def get(self, request: web.Request) -> web.Response:
         client = self._client(request.query.get("entry_id"), request.query.get("camera"))
@@ -608,7 +644,37 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
         data["time_zone"] = str(zone)
         data["day_start"] = int(datetime.combine(selected_day, time.min, zone).timestamp())
         data["day_end"] = int(datetime.combine(selected_day + timedelta(days=1), time.min, zone).timestamp())
+        if data.get("on_demand") and not client.background_work_paused:
+            camera = next((row for row in data["cameras"] if row["dev_id"] == request.query.get("camera")), None)
+            lookup = getattr(getattr(client, "_backend", None), "person_notification_times", None)
+            if camera and any(row["start"] < data["day_end"] and row["end"] > data["day_start"]
+                              for row in camera["recording_ranges"]) and callable(lookup):
+                pending = self._notification_data(camera, lookup, data["day_start"], data["day_end"])
+                data["catalog_refresh_pending"] = data.get("catalog_refresh_pending", False) or pending
         return web.json_response(data)
+
+    def _notification_data(self, camera, lookup, start, end):
+        key = (lookup, camera["dev_id"], start, end)
+        loop = asyncio.get_running_loop()
+        cached = self._notification_markers.get(key)
+        if cached and cached[0] > loop.time():
+            _add_notification_markers(camera, lambda *_: cached[1], start, end)
+            return False
+        if self._notification_refresh_task and not self._notification_refresh_task.done():
+            return True
+
+        async def refresh():
+            timestamps = ()
+            try:
+                timestamps = await self.hass.async_add_executor_job(lookup, key[1], start, end)
+            except Exception:
+                _LOGGER.debug("Person notification history unavailable", exc_info=True)
+            if len(self._notification_markers) >= 64:
+                self._notification_markers.pop(next(iter(self._notification_markers)))
+            self._notification_markers[key] = (loop.time() + 300, timestamps)
+
+        self._notification_refresh_task = self.hass.async_create_task(refresh())
+        return True
 
     def _schedule_catalog_refresh(
         self,

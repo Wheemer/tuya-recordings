@@ -1257,21 +1257,48 @@ class NativeRelayPlaybackSession:
                 encrypted=0,
             )
         )
-        while True:
+        try:
+            page = await self._collect_catalog_reply(request_id, lambda command: decode_catalog_reply(
+                command, request_id=request_id, version=version, day=day))
+            _LOGGER.debug("Native day catalog result: dev=%s day=%s version=%s fragments=%s",
+                          self._native_config.dev_id, day, version, len(page.items))
+            return page
+        except NativeSimpleError as err:
+            raise NativeRelayPlaybackError(f"Camera returned an invalid catalog reply: {err}") from err
+
+    async def _collect_catalog_reply(self, request_id, decode):
+        """The APK accumulates videos_arr callbacks up to videos_cnt without resending."""
+        items = []
+        total = None
+        pages = None
+        next_page = 1
+        for _ in range(1024):
             command = await self._receive_or_transport_failure(self._control_messages)
             if command.request_id != request_id:
                 continue
-            try:
-                page = decode_catalog_reply(
-                    command, request_id=request_id, version=version
-                )
-                _LOGGER.debug("Native day catalog result: dev=%s day=%s version=%s bytes=%s fragments=%s",
-                              self._native_config.dev_id, day, version, len(command.payload), len(page.items))
-                return page
-            except NativeSimpleError as err:
-                raise NativeRelayPlaybackError(
-                    f"Camera returned an invalid catalog reply: {err}"
-                ) from err
+            page = decode(command)
+            if page.total_pages > 1 or pages is not None:
+                if page.page != next_page or (pages is not None and pages != page.total_pages):
+                    raise NativeSimpleError("Catalog response pages changed or arrived out of order")
+                pages = page.total_pages
+                next_page += 1
+                items.extend(page.items)
+                if len(items) > 86400:
+                    raise NativeSimpleError("Catalog exceeds collection limit")
+                if page.page == pages:
+                    return replace(page, total_pages=1, page=1, total_files=len(items), items=tuple(items))
+                continue
+            if total is not None and total != page.total_files:
+                raise NativeSimpleError("Catalog total changed during response collection")
+            total = page.total_files
+            if total > 86400 or len(items) + len(page.items) > total:
+                raise NativeSimpleError("Catalog exceeds reported total")
+            items.extend(page.items)
+            if len(items) == total:
+                return replace(page, items=tuple(items))
+            if not page.items:
+                raise NativeSimpleError("Catalog response collection made no progress")
+        raise NativeSimpleError("Catalog response exceeded collection limit")
 
     async def _query_paged_recordings(self, day: date) -> NativeV4CatalogPage:
         items = []
@@ -1339,9 +1366,17 @@ class NativeRelayPlaybackSession:
         collection_timeout_seconds = 15.0
         max_pages = 1024
         max_items = 86400
-        # V1 carries a zero-based page ID. V2 has no wire page selector and
-        # returns its complete JSON list in one callback.
+        # V1 requests zero-based pages. V2 has no request page selector;
+        # accumulate the response pages under the same request ID.
         async with asyncio.timeout(collection_timeout_seconds):
+            if self._native_config.event_catalog_v2:
+                request_id = self._allocate_request_id()
+                self._send_control(encode_event_catalog_request(request_id=request_id, channel=0, day=day, v2=True))
+                try:
+                    return await self._collect_catalog_reply(request_id, lambda command:
+                        decode_event_catalog_reply(command, request_id=request_id, v2=True, day=day))
+                except NativeSimpleError as err:
+                    raise NativeRelayPlaybackError(f"Camera returned an invalid event catalog reply: {err}") from err
             for page_index in range(max_pages):
                 request_id = self._allocate_request_id()
                 self._send_control(

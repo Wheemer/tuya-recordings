@@ -137,6 +137,8 @@ def camera_wake_capabilities_from_native_devices(devices: list[dict[str, Any]]) 
             and wake in WAKE_CAPABILITIES else "unknown",
             "direct": device.get("wakeDirect") is True,
             "lan_signaling_capable": device.get("lanSignalingCapable") is True,
+            **({"person_event_ids": device["personPlaybackEventIds"]}
+               if isinstance(device.get("personPlaybackEventIds"), list) else {}),
             **({"evidence": device["sdWakeEvidence"]} if isinstance(device.get("sdWakeEvidence"), dict) else {}),
             **({"detail_lookup": device["sdWakeDetailLookup"]} if isinstance(device.get("sdWakeDetailLookup"), str) else {}),
             **({"schema_lookup": device["sdSchemaLookup"]} if isinstance(device.get("sdSchemaLookup"), str) else {}),
@@ -153,6 +155,7 @@ def camera_wake_capabilities_from_native_devices(devices: list[dict[str, Any]]) 
         if isinstance(dev_id := device.get("devId"), str) and dev_id in cameras
         and (type(eligible := device.get("sdLowPowerWake")) is bool
              or isinstance(device.get("sdWakeEvidence"), dict)
+             or isinstance(device.get("personPlaybackEventIds"), list)
              or isinstance(device.get("wakeCapability"), str))
     }
 
@@ -2027,6 +2030,16 @@ class TuyaRecordingsClient:
 
     def _reconcile_catalog(self, dev_id, fresh, previous, scanned_days):
         """Replace successful remote days without deleting retained local clips."""
+        previous_by_key = {(clip.get("start"), clip.get("end")): clip for clip in previous}
+        enriched = []
+        for clip in fresh:
+            raw = clip.get("raw") or {}
+            old_raw = previous_by_key.get((clip.get("start"), clip.get("end")), {}).get("raw") or {}
+            if raw.get("event_catalog_status") != "received" and not raw.get("cameraEvents") and old_raw.get("cameraEvents"):
+                carried = {key: old_raw[key] for key in ("cameraEvents", "person_event_ids") if key in old_raw}
+                clip = {**clip, "raw": {**carried, **raw, "cameraEvents": carried["cameraEvents"]}}
+            enriched.append(clip)
+        fresh = enriched
         days = set(scanned_days)
         fresh_keys = {(clip.get("start"), clip.get("end")) for clip in fresh}
         retained = []
