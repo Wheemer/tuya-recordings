@@ -145,6 +145,7 @@ class NativeCameraSessionConfig:
     app_device_fingerprint: str = field(default="", repr=False)
     mqtt_protocol_version: str = "2.2"
     wake_capability: str = "unknown"
+    person_event_ids: tuple[int, ...] = ()
     wake_direct: bool = False
     lan_signaling_capable: bool = False
     sd_low_power_wake: bool | None = None

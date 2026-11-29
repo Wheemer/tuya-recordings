@@ -28,6 +28,7 @@ from .native_relay_playback import (
 )
 from .native_session import NativeCameraSessionConfig, NativePlaybackRequest
 from .native_thumbnail import NativeThumbnailReady
+from .native_detections import merge_detection_rows
 
 
 class NativeRelayRuntimeError(RuntimeError):
@@ -41,6 +42,31 @@ _PLAYBACK_STOP_TIMEOUT_SECONDS = 5.0
 _THUMBNAIL_DEADLINE_GRACE_SECONDS = 1.0
 _STOP_WORKER = object()
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _catalog_detection_rows(playback, page, day, config, wait, cancelled):
+    rows = [item.as_recording() for item in page.items]
+    if not config.event_catalog_supported or not rows:
+        _LOGGER.debug("Native detection catalog: dev=%s day=%s local_storage=%s route=%s inline_events=%s",
+                      config.dev_id, day, config.local_storage, "not_advertised" if not config.event_catalog_supported else "empty_day",
+                      sum(len(row.get("cameraEvents", [])) + len(row.get("aiDetectList", [])) for row in rows))
+        return rows, False
+    try:
+        events = await wait(playback.query_event_recordings(day))
+    except Exception as error:
+        if cancelled():
+            raise
+        _LOGGER.warning("Native detection catalog failed: dev=%s day=%s route=%s error=%s; retaining recording ranges",
+                        config.dev_id, day, "v2" if config.event_catalog_v2 else "v1", type(error).__name__)
+        return [{**row, "event_catalog_status": "failed"} for row in rows], True
+    merged = merge_detection_rows(rows, [item.as_recording() for item in events.items])
+    if config.person_event_ids:
+        for row in merged:
+            row["person_event_ids"] = list(config.person_event_ids)
+    _LOGGER.debug("Native detection catalog: dev=%s day=%s route=%s fragments=%s event_records=%s matched_events=%s",
+                  config.dev_id, day, "v2" if config.event_catalog_v2 else "v1", len(rows), len(events.items),
+                  sum(len(row["cameraEvents"]) for row in merged))
+    return merged, False
 
 
 async def _close_worker_transport(worker, playback, *, abort=False):
@@ -649,9 +675,16 @@ class NativeRelayPlaybackWorker:
                                 self._media_secrets.prefetch,
                                 [item.uuid for item in page.items if item.encrypt and item.uuid],
                             )
-                        results.append(
-                            (day, [item.as_recording() for item in page.items])
-                        )
+                        if work.events or not work.retry_offer:
+                            rows = [item.as_recording() for item in page.items]
+                        else:
+                            rows, detection_failed = await _catalog_detection_rows(
+                                playback, page, day, self._config,
+                                lambda operation: self._wait_for_work(operation, work, timeout=self._command_timeout),
+                                lambda: self._work_cancelled(work),
+                            )
+                            failed |= detection_failed
+                        results.append((day, rows))
                     work.results = results
             except BaseException as err:  # noqa: BLE001 - cross-thread handoff
                 failed = True
@@ -1485,7 +1518,14 @@ class NativeRelayRuntimeSession:
                 if self.media_secrets is not None:
                     await asyncio.to_thread(self.media_secrets.prefetch,
                         [item.uuid for item in page.items if item.encrypt and item.uuid])
-                results.append((day, [item.as_recording() for item in page.items]))
+                rows = [item.as_recording() for item in page.items]
+                if ON_DEMAND_OFFER_RETRIES.get():
+                    rows, _ = await _catalog_detection_rows(
+                        playback, page, day, self.config,
+                        lambda operation: self._wait_cancelable(operation, timeout=self.signaling_timeout),
+                        self._cancelled,
+                    )
+                results.append((day, rows))
             return results
         finally:
             await _close_worker_transport(self, playback)

@@ -383,7 +383,7 @@ def main() -> None:
                   const page = root.querySelector('.page').getBoundingClientRect();
                   const player = root.querySelector('.timeline-player').getBoundingClientRect();
                   const timeline = root.querySelector('.timeline-shell').getBoundingClientRect();
-                  return {pageHeight: page.height, playerTop: player.top, playerBottom: player.bottom, timelineTop: timeline.top, pageRight: page.right};
+                  return {pageHeight: page.height, playerTop: player.top, playerBottom: player.bottom, timelineTop: timeline.top, pageRight: page.right, aligned: player.left === timeline.left && player.width === timeline.width};
                 }"""
             )
             page.set_viewport_size({"width": 1024, "height": 600})
@@ -393,7 +393,7 @@ def main() -> None:
                   const page = root.querySelector('.page').getBoundingClientRect();
                   const player = root.querySelector('.timeline-player').getBoundingClientRect();
                   const timeline = root.querySelector('.timeline-shell').getBoundingClientRect();
-                  return {pageHeight: page.height, playerTop: player.top, playerBottom: player.bottom, timelineTop: timeline.top, documentWidth: document.documentElement.scrollWidth};
+                  return {pageHeight: page.height, playerTop: player.top, playerBottom: player.bottom, timelineTop: timeline.top, documentWidth: document.documentElement.scrollWidth, aligned: player.left === timeline.left && player.width === timeline.width};
                 }"""
             )
             calendar_report = page.evaluate(
@@ -494,8 +494,10 @@ def main() -> None:
         assert report["emptyDayKeepsViewer"] is True
         assert report["timelineRight"] <= report["viewportWidth"] + 1
         assert report["documentWidth"] <= report["viewportWidth"]
-        assert 498 <= desktop_player_width <= 502
-        assert desktop_geometry["pageHeight"] <= 720
+        assert 620 <= desktop_player_width <= 625
+        assert desktop_geometry["aligned"]
+        assert compact_desktop_geometry["aligned"]
+        assert desktop_geometry["pageHeight"] <= 720, desktop_geometry
         assert 0 <= desktop_geometry["timelineTop"] - desktop_geometry["playerBottom"] <= 10
         assert compact_desktop_geometry["pageHeight"] <= 600, compact_desktop_geometry
         assert 0 <= compact_desktop_geometry["timelineTop"] - compact_desktop_geometry["playerBottom"] <= 10
@@ -532,7 +534,7 @@ def main() -> None:
         assert abs(cancellation_report["beforeCancellation"] - 19 * 3600) <= 30, cancellation_report
         assert abs(cancellation_report["afterCancellationAndRender"] - cancellation_report["beforeCancellation"]) <= 1, cancellation_report
         assert "Recorded video" in report["text"]
-        assert "Drag to browse, tap a recording to play" in report["text"]
+        assert "Recorded video" in report["text"]
         assert stale_report["calls"] == [
             "tuya_recordings/panel?",
             "tuya_recordings/panel?camera=fixture&date=2026-09-21",

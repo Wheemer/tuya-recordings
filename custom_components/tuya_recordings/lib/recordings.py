@@ -58,6 +58,9 @@ def normalize_clip(
                 "encrypt_md5",
                 "cameraChannel",
                 "aiDetectList",
+                "cameraEvents",
+                "event_catalog_status",
+                "person_event_ids",
                 "fragments",
             }
             or looks_like_thumbnail_key(key)

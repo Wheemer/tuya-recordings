@@ -356,6 +356,21 @@ def test_decodes_apk_camel_case_catalog_items():
     }
 
 
+def test_legacy_catalog_ignores_eight_bytes_after_counted_records():
+    body = bytearray(20)
+    struct.pack_into("<I", body, 16, 1)
+    body.extend(struct.pack("<III", 0, 1795824000, 1795824060))
+    first = decode_catalog_reply(NativeSimpleCommand(7, 1, 3, 1, bytes(body) + bytes(8)), request_id=7)
+    second = decode_catalog_reply(
+        NativeSimpleCommand(7, 1, 3, 1, bytes(body) + struct.pack("<II", 1795824010, 1795824020)),
+        request_id=7,
+    )
+    assert first == second
+    assert len(second.items) == 1
+    assert not second.items[0].ai_detections
+    assert not second.items[0].camera_events
+
+
 def test_decodes_apk_v1_binary_catalog_items():
     payload = bytearray(0x18 + 2 * 12)
     struct.pack_into("<I", payload, 0x10, 2)

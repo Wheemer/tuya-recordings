@@ -335,7 +335,7 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                     }""")
                     assert ordering == {"sameVideo": True, "sameSource": True, "revision": True,
                                         "selected": True, "progressed": True, "paused": False}, ordering
-                    assert {"20261115-camera-order", "20261114-private-cache-36"}.issubset(
+                    assert {"20261129-balanced-player-spacing", "20261114-private-cache-36"}.issubset(
                         result["builds"]), result
                     if directory := os.environ.get("TUYA_TEST_ARTIFACT_DIR"):
                         artifacts = Path(directory)

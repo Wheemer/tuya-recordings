@@ -50,7 +50,6 @@ jobs:
               json.loads(path.read_text(encoding="utf-8"))
           PY
           python -m ruff check custom_components tests
-          python -m pytest -q
       - name: Validate HACS release archive layout
         run: |
           python tools/build_release_zip.py --output "$RUNNER_TEMP/tuya_recordings.zip"
@@ -63,6 +62,10 @@ jobs:
           python tests/panel_style.browser.py
           node --check custom_components/tuya_recordings/frontend/camera-player.js
           node --check custom_components/tuya_recordings/frontend/panel.js
+      - name: Run pytest suite
+        env:
+          PYTHONPATH: .
+        run: python -m pytest -q
 
   hassfest:
     runs-on: ubuntu-latest

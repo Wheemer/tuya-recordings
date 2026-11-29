@@ -155,10 +155,19 @@ prior playback before the next one begins. Catalog refresh is serialized with
 playback, and a playback request takes priority over a background catalog
 refresh. The default catalog interval is 15 minutes.
 
-Person markers are conservative by design: a marker is shown only when the
-camera's explicit person-event timestamp falls within a matching native
-SD-card recording range. A missing marker is preferable to a marker placed at
-the wrong moment.
+Detection markers use camera-provided AI intervals or explicit native event
+timestamps matched to SD-card recording ranges. Cameras advertising separate
+event history are queried on the same serialized metadata connection after the
+recording ranges, using their advertised event-catalog version. Inline AI data
+remains available independently of that route.
+
+No Home Assistant event entities, sensor state-change times, or inferred clip
+start times are used to position markers. Timestamp-only events stay point
+markers rather than receiving invented durations. Unnamed native events retain
+their camera event IDs rather than being guessed to mean person detection.
+Recording ranges without detection metadata do not establish that no detection
+occurred. A failed event-history query preserves playable ranges and previously
+confirmed detections for the same recordings.
 
 ### Optional: local MP4 cache
 

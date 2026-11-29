@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 import time
 from typing import Any
@@ -85,6 +85,7 @@ class NativeAppCameraConfigProvider:
             result = self.call_api(api, version, body, extra_params)
             camera_info = extract_camera_info(result)
             wake = self.wake_capability_lookup(dev_id)
+            person_ids = wake.get("person_event_ids") if isinstance(wake, dict) else None
             direct = isinstance(wake, dict) and wake.get("direct") is True
             sd_low_power = wake.get("sd_low_power") if isinstance(wake, dict) else None
             sd_status_dp = wake.get("sd_status_mqtt_dp") if isinstance(wake, dict) else None
@@ -115,6 +116,10 @@ class NativeAppCameraConfigProvider:
                 sd_status_lan_error_route=lan_error_route if isinstance(lan_error_route, str) else "",
                 sd_status_mqtt_capable=mqtt_capable,
             )
+            if isinstance(person_ids, list):
+                config = replace(config, person_event_ids=tuple(
+                    value for value in person_ids if type(value) is int and value > 0
+                ))
         except NativeGatewayAuthError as err:
             raise NativeCameraConfigAuthError(
                 f"Smart Life app-session authorization expired ({context})"

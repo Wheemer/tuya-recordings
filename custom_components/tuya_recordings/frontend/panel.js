@@ -1,4 +1,4 @@
-const PANEL_BUILD = "20261115-camera-order";
+const PANEL_BUILD = "20261129-balanced-player-spacing";
 
 class TuyaRecordingsPanel extends HTMLElement {
   constructor() {
@@ -260,8 +260,8 @@ class TuyaRecordingsPanel extends HTMLElement {
         .camera-player .player-status { position: absolute; z-index: 4; top: 10px; left: 50%; translate: -50% 0; max-width: calc(100% - 24px); border-radius: 4px; background: #101010d9; color: #eee; font-size: 12px; line-height: 1.25; text-align: center; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .camera-player .player-status:not(:empty) { padding: 6px 9px; }
         .clip[playing] .thumb:has(.camera-player) { aspect-ratio: 16 / 9; }
-        .timeline-view { display: grid; grid-template-columns: minmax(0, 760px); justify-content: center; align-items: start; gap: 8px; background: var(--card-background-color); }
-        .timeline-player { position: relative; width: min(100%, 500px); aspect-ratio: 16 / 9; justify-self: center; margin: 0; background: #101010; border: 1px solid var(--divider-color); border-radius: 6px; overflow: hidden; contain: layout paint; }
+        .timeline-view { display: grid; grid-template-columns: minmax(0, 760px); justify-content: center; align-items: start; gap: 8px; padding-block: 4px; background: var(--card-background-color); }
+        .timeline-player { position: relative; width: 100%; box-sizing: border-box; aspect-ratio: 16 / 9; justify-self: center; margin: 0; background: #101010; border: 1px solid var(--divider-color); border-radius: 6px; overflow: hidden; contain: layout paint; }
         .timeline-player > * { position: absolute; inset: 0; }
         .timeline-player .camera-player, .timeline-player .timeline-poster { width: 100%; height: 100%; min-height: 0; }
         .timeline-player .camera-player { display: flex; flex-direction: column; }
@@ -272,26 +272,38 @@ class TuyaRecordingsPanel extends HTMLElement {
         .timeline-poster .play-mark { position: absolute; inset: 0; display: grid; place-items: center; }
         .timeline-poster .play-mark ha-icon { --mdc-icon-size: 62px; color: var(--recordings-accent); filter: drop-shadow(0 2px 4px #0008); }
         .timeline-empty-player { cursor: default; grid-template-rows: auto auto; align-content: center; gap: 10px; color: #aaa; font-size: 13px; }
-        .timeline-shell { margin: 0; width: 100%; padding: 8px 0 4px; background: var(--card-background-color); overflow: hidden; }
+        .timeline-shell { margin: 0; width: 100%; padding-block-start: 8px; background: var(--card-background-color); overflow: hidden; }
         .timeline-heading { display: grid; justify-items: center; gap: 2px; padding: 0 12px 6px; }
         .timeline-heading strong { font-size: 13px; font-weight: 500; color: var(--secondary-text-color); }
         .timeline-heading span { font-size: 18px; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--primary-text-color); }
-        .time-ruler-wrap { position: relative; height: 88px; border-top: 1px solid var(--divider-color); border-bottom: 1px solid var(--divider-color); background: var(--secondary-background-color, #f3f4f6); overflow: hidden; }
+        .time-ruler-wrap { position: relative; height: 80px; border-block: 1px solid var(--divider-color); background: var(--secondary-background-color, #f3f4f6); overflow: hidden; }
         .time-ruler { width: 100%; height: 100%; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; touch-action: none; cursor: grab; user-select: none; }
         .time-ruler:active, .time-ruler[data-dragging="true"] { cursor: grabbing; user-select: none; }
         .time-ruler::-webkit-scrollbar { display: none; }
         .time-ruler-content { position: relative; width: 2880px; height: 100%; margin-inline: calc(50% - 1px); background-image: repeating-linear-gradient(to right, transparent 0, transparent 19px, color-mix(in srgb, var(--secondary-text-color) 28%, transparent) 19px, color-mix(in srgb, var(--secondary-text-color) 28%, transparent) 20px); background-size: 120px 12px; background-position: 0 32px; background-repeat: repeat-x; }
         .timeline-hour { position: absolute; top: 9px; translate: -50% 0; font-size: 11px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; white-space: nowrap; }
         .timeline-hour::after { content: ""; position: absolute; left: 50%; top: 19px; width: 1px; height: 18px; background: color-mix(in srgb, var(--secondary-text-color) 60%, transparent); }
-        .recording-lane { position: absolute; inset: 49px 0 auto; height: 24px; background: color-mix(in srgb, var(--divider-color) 55%, transparent); }
-        .recording-segment { pointer-events: none; position: absolute; top: 3px; height: 18px; min-width: 4px; border: 0; border-radius: 2px; padding: 0; background: #ff592a; box-shadow: inset 0 0 0 1px #e2471d; }
+        .recording-lane { position: absolute; inset: 65px 0 auto; height: 5px; background: color-mix(in srgb, var(--divider-color) 55%, transparent); }
+        .recording-segment { pointer-events: none; position: absolute; height: 5px; min-width: 2px; border: 0; border-radius: 2px; padding: 0; background: var(--secondary-text-color, #656d78); }
         .recording-segment:hover, .recording-segment:focus-visible { filter: brightness(1.08); outline: 2px solid var(--primary-text-color); outline-offset: 1px; }
-        .person-detection-marker { pointer-events: none; position: absolute; z-index: 2; top: -5px; width: 3px; height: 34px; translate: -1px 0; background: #ef3e3e; box-shadow: 0 0 0 1px color-mix(in srgb, #ef3e3e 55%, transparent); }
+        .detection-lane { position: absolute; inset: 46px 0 auto; height: 18px; }
+        .person-detection-marker { pointer-events: none; position: absolute; top: 4px; min-width: 9px; height: 9px; translate: -50% 0; border-radius: 9px; background: #c92338; }
+        .person-detection-marker[data-count] { top: 0; z-index: 4; display: grid; place-items: center; min-width: 20px; height: 17px; padding-inline: 3px; color: white; font-size: 11px; font-variant-numeric: tabular-nums; }
+        .person-navigation { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 5px; margin-block: 6px; }
+        .timeline-control-group { display: grid; justify-items: center; gap: 4px; }
+        .timeline-control-group + .timeline-control-group { border-inline-start: 1px solid var(--divider-color); padding-inline-start: 12px; margin-inline-start: 7px; }
+        .timeline-heading .timeline-control-label { font-size: 12px; color: var(--secondary-text-color); }
+        .timeline-control-buttons { display: flex; gap: 5px; }
+        .timeline-shell .timeline-heading { display: flex; flex-direction: row; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 0 0 6px; }
+        .timeline-heading .person-navigation { margin: 0; gap: 8px; }
+        .timeline-heading #timeline-clock { font-size: 16px; white-space: nowrap; }
+        .person-navigation button { width: 36px; height: 36px; display: grid; place-items: center; color: var(--primary-text-color); background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 6px; cursor: pointer; }
+        .person-navigation button:disabled { opacity: .4; cursor: default; }
         .timeline-legend b { width: 8px; height: 8px; border-radius: 50%; background: #ef3e3e; }
         .timeline-playhead { pointer-events: none; position: absolute; z-index: 3; left: 50%; top: 0; bottom: 0; width: 2px; translate: -1px 0; background: #ff592a; box-shadow: 0 0 0 1px color-mix(in srgb, var(--card-background-color) 70%, transparent); }
         .timeline-playhead::before { content: ""; position: absolute; top: 0; left: 50%; translate: -50% 0; width: 0; height: 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-top: 9px solid #ff592a; }
         .timeline-legend { display: flex; justify-content: center; align-items: center; gap: 8px; min-height: 27px; padding: 5px 14px 0; font-size: 12px; color: var(--secondary-text-color); }
-        .timeline-legend i { width: 13px; height: 7px; border-radius: 2px; background: #ff592a; }
+        .timeline-legend i { width: 13px; height: 5px; border-radius: 2px; background: var(--secondary-text-color, #656d78); }
         :host {
           --recordings-accent: #e85b24;
           display: block;
@@ -588,8 +600,8 @@ class TuyaRecordingsPanel extends HTMLElement {
           background: var(--card-background-color);
         }
         .error { color: var(--error-color); }
-        @media (min-width: 901px) and (max-height: 650px) {
-          .timeline-player { width: min(100%, 460px); }
+        @media (min-width: 901px) {
+          .timeline-view { grid-template-columns: minmax(0, clamp(400px, calc((100vh - 370px) * 16 / 9), 760px)); }
         }
         @media (max-width: 900px) {
           .page {
@@ -614,14 +626,12 @@ class TuyaRecordingsPanel extends HTMLElement {
           .toolbar .toolbar-actions { grid-column: 3; grid-row: 1; }
           .page-heading { margin-bottom: 20px; }
           h1 { font-size: 21px; }
-          .timeline-view { grid-template-columns: 1fr; gap: 0; }
+          .timeline-view { grid-template-columns: 1fr; gap: 0; padding-block: 12px; }
           .timeline-player { width: 100%; }
-          .timeline-shell { padding: 14px 0 12px; }
+          .timeline-shell { padding-block-start: 14px; }
           .timeline-heading { gap: 3px; padding: 0 16px 10px; }
-          .timeline-heading span { font-size: 22px; }
-          .time-ruler-wrap { height: 112px; }
-          .recording-lane { inset-block-start: 58px; height: 28px; }
-          .recording-segment { height: 22px; }
+          .timeline-heading span { font-size: 16px; }
+          .person-navigation button { width: 44px; height: 44px; }
           .timeline-legend { min-height: 35px; padding-top: 8px; }
           .stats-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -796,6 +806,10 @@ class TuyaRecordingsPanel extends HTMLElement {
     const preview = selected || ranges[ranges.length - 1] || null;
     const { start: dayStart, duration: dayDuration } = this.timelineDayBounds();
     const selectedTime = this.timelineInitialTime(ranges, dayStart);
+    const detectionLabels = new Set();
+    const markers = this.renderAIDetectionMarkers(this.camera?.ai_detections || [], detectionLabels);
+    const detectionLegend = [...detectionLabels].map((label) => `<b></b><span>${this.escape(label)}</span>`).join("");
+    const hasPeople = detectionLabels.has("Person detection");
     const player = selected?.signed_playback_url
       ? this.renderPlayer(selected, "timeline-video")
       : preview
@@ -807,17 +821,36 @@ class TuyaRecordingsPanel extends HTMLElement {
     return `<section class="timeline-view" aria-label="SD card timeline">
       <div class="timeline-player">${player}</div>
       <div class="timeline-shell">
-        <div class="timeline-heading"><strong>${this.escape(this.formatDisplayDate(this.selectedDate))}</strong><span id="timeline-clock">${this.escape(this.formatTime(selectedTime))}</span></div>
+        <div class="timeline-heading">
+          <span id="timeline-clock">${this.escape(this.formatTime(selectedTime))}</span>
+          <div class="person-navigation">
+            ${hasPeople ? `<div class="timeline-control-group" role="group" aria-labelledby="person-control-label">
+              <span id="person-control-label" class="timeline-control-label">Person detection</span>
+              <div class="timeline-control-buttons">
+                <button id="previous-person" type="button" aria-label="Previous person detection" title="Previous person detection"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
+                <button id="next-person" type="button" aria-label="Next person detection" title="Next person detection"><ha-icon icon="mdi:chevron-right"></ha-icon></button>
+              </div>
+            </div>` : ""}
+            <div class="timeline-control-group" role="group" aria-labelledby="zoom-control-label">
+              <span id="zoom-control-label" class="timeline-control-label">Timeline zoom</span>
+              <div class="timeline-control-buttons">
+                <button id="timeline-zoom-out" type="button" aria-label="Zoom out" title="Zoom out"><ha-icon icon="mdi:minus"></ha-icon></button>
+                <button id="timeline-zoom-in" type="button" aria-label="Zoom in" title="Zoom in"><ha-icon icon="mdi:plus"></ha-icon></button>
+              </div>
+            </div>
+          </div>
+        </div>
         <div class="time-ruler-wrap">
           <div id="recording-timeline" class="time-ruler" role="slider" tabindex="0" aria-label="Recording timeline" aria-valuemin="0" aria-valuemax="${dayDuration}">
-            <div class="time-ruler-content">
+            <div class="time-ruler-content" style="width:${this.timelineWidth}px">
               ${this.renderTimelineHours()}
-              <div class="recording-lane">${this.renderRecordingSegments(ranges)}${this.renderAIDetectionMarkers(this.camera?.ai_detections || [])}</div>
+              <div class="recording-lane" aria-label="Recordings">${this.renderRecordingSegments(ranges)}</div>
+              <div class="detection-lane" aria-label="${hasPeople ? "Person detection" : "Detections"}">${markers}</div>
             </div>
           </div>
           <div class="timeline-playhead" aria-hidden="true"></div>
         </div>
-        <div class="timeline-legend">${ranges.length ? '<i></i><span>Recorded video</span><b></b><span>AI detection</span><span>Drag to browse, tap a recording to play</span>' : '<span>No recorded video on this day</span>'}</div>
+        <div class="timeline-legend">${ranges.length ? `<i></i><span>Recorded video</span>${detectionLegend}` : '<span>No recorded video on this day</span>'}</div>
       </div>
     </section>`;
   }
@@ -875,17 +908,31 @@ class TuyaRecordingsPanel extends HTMLElement {
     }).join("");
   }
 
-  renderAIDetectionMarkers(detections) {
+  get timelineWidth() { return 2880 * (this.timelineZoom || 1); }
+
+  renderAIDetectionMarkers(detections, legend = new Set()) {
     const { start: dayStart, end: dayEnd, duration } = this.timelineDayBounds();
-    return detections.map((detection) => {
+    const groups = [];
+    for (const detection of [...detections].sort((a, b) => a.start - b.start)) {
       const detectedAt = Number(detection?.start);
-      const detectedEnd = Number(detection?.end);
-      if (!Number.isFinite(detectedAt) || !Number.isFinite(detectedEnd) || detectedEnd <= detectedAt || detectedAt < dayStart || detectedAt >= dayEnd) return "";
+      const point = detection?.end === undefined;
+      const detectedEnd = point ? detectedAt : Number(detection.end);
+      if (!Number.isFinite(detectedAt) || !Number.isFinite(detectedEnd) || (!point && detectedEnd <= detectedAt) || detectedAt < dayStart || detectedAt >= dayEnd) continue;
       const left = ((detectedAt - dayStart) / duration) * 100;
-      const width = Math.max(0.14, ((Math.min(detectedEnd, dayEnd) - detectedAt) / duration) * 100);
-      const code = typeof detection?.ai_code === "string" ? detection.ai_code : "AI";
-      const label = this.escape(`${code} detected at ${this.formatTime(detectedAt)}`);
-      return `<span class="person-detection-marker" style="left:${left}%;width:${width}%" title="${label}" aria-label="${label}"></span>`;
+      const rawCode = typeof detection?.ai_code === "string" ? detection.ai_code : "AI";
+      const code = rawCode.startsWith("camera_event_") ? `Camera event ${rawCode.slice(13)}` : rawCode;
+      const category = rawCode === "person" ? "Person detection" : rawCode.startsWith("camera_event_") ? "Camera event" : "AI detection";
+      legend.add(category);
+      const previous = groups.at(-1);
+      if (previous && previous.category === category && (left - previous.left) * this.timelineWidth / 100 < 22) {
+        previous.count++;
+      } else {
+        groups.push({left, category, count: 1, label: `${rawCode === "person" ? category : code} at ${this.formatTime(detectedAt)}`});
+      }
+    }
+    return groups.map(({left, category, count, label}) => {
+      const text = this.escape(count > 1 ? `${category}: ${count} nearby events; first ${label}` : label);
+      return `<span class="person-detection-marker" style="left:${left}%" ${count > 1 ? 'data-count' : ''} title="${text}" aria-label="${text}">${count > 1 ? count : ""}</span>`;
     }).join("");
   }
 
@@ -1549,6 +1596,41 @@ class TuyaRecordingsPanel extends HTMLElement {
         removeGlobalPointerListeners();
       },
     };
+    const personTimes = [...new Set((this.camera?.ai_detections || [])
+      .filter(item => item.ai_code === "person" && item.start >= dayStart && item.start < dayStart + dayDuration)
+      .map(item => item.start))].sort((a, b) => a - b);
+    const jump = async (direction) => {
+      const anchor = this.timelineAnchor;
+      const current = anchor?.camera === this.selectedCamera && anchor?.date === this.selectedDate
+        && Math.abs(anchor.time - epochAtPlayhead()) <= dayDuration / scrollWidth()
+        ? anchor.time : epochAtPlayhead();
+      const target = direction < 0 ? personTimes.findLast(time => time < current) : personTimes.find(time => time > current);
+      if (target === undefined) return;
+      followPlayback = false;
+      playbackUpdatesSuspended = true;
+      applyTime(target);
+      this.timelineAnchor = { camera: this.selectedCamera, date: this.selectedDate, time: target };
+      await playAt(target);
+    };
+    this.shadowRoot.getElementById("previous-person")?.addEventListener("click", () => void jump(-1));
+    this.shadowRoot.getElementById("next-person")?.addEventListener("click", () => void jump(1));
+    const zoomIn = this.shadowRoot.getElementById("timeline-zoom-in");
+    const zoomOut = this.shadowRoot.getElementById("timeline-zoom-out");
+    const updateZoom = () => {
+      zoomOut.disabled = (this.timelineZoom || 1) === 1;
+      zoomIn.disabled = this.timelineZoom === 64;
+    };
+    const zoom = (factor) => {
+      const epoch = epochAtPlayhead();
+      this.timelineZoom = Math.min(64, Math.max(1, (this.timelineZoom || 1) * factor));
+      content.style.width = `${this.timelineWidth}px`;
+      content.querySelector(".detection-lane").innerHTML = this.renderAIDetectionMarkers(this.camera?.ai_detections || []);
+      applyTime(epoch);
+      updateZoom();
+    };
+    zoomIn?.addEventListener("click", () => zoom(2));
+    zoomOut?.addEventListener("click", () => zoom(.5));
+    updateZoom();
     applyTime(this.timelineInitialTime(ranges, dayStart));
   }
 
