@@ -600,6 +600,9 @@ class TuyaRecordingsPanel extends HTMLElement {
           background: var(--card-background-color);
         }
         .error { color: var(--error-color); }
+        @media (min-width: 901px) {
+          .timeline-view { grid-template-columns: minmax(0, clamp(400px, calc((100vh - 370px) * 16 / 9), 760px)); }
+        }
         @media (max-width: 900px) {
           .page {
             padding: 16px;
