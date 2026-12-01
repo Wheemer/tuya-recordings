@@ -1,5 +1,9 @@
 # Changelog
 
+## Tuya Recordings v0.4.15 (2026-12-01)
+
+- Ship correctly sized Home Assistant logos and keep forum artwork outside the integration's brand directory.
+
 ## Tuya Recordings v0.4.14 (2026-12-01)
 
 - Prevent late responses to older timeline seeks from overriding the latest seek.
