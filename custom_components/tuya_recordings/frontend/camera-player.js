@@ -1,6 +1,6 @@
 import './vendor/plyr/plyr.min.js';
 
-export const CAMERA_PLAYER_BUILD = '20261114-private-cache-36';
+export const CAMERA_PLAYER_BUILD = '20261201-seek-recovery';
 
 // Plyr owns presentation; camera seeks remain signed, serialized server requests.
 export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
@@ -17,6 +17,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
   let timelineSocket = null;
   let timelineSeekTimer = null;
   let pendingTimelineSeek = null;
+  let timelineSeekDeadline = null;
   let streamObjectUrl = '';
   let audioContext = null;
   let audioGain = null;
@@ -121,6 +122,10 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       status.textContent = 'Audio playback failed: ' + messageFor(error);
     });
   };
+  const clearTimelineSeekDeadline = () => {
+    if (timelineSeekDeadline !== null) clearTimeout(timelineSeekDeadline);
+    timelineSeekDeadline = null;
+  };
   const release = () => {
     releasing = true;
     cameraClockMappings = [];
@@ -132,6 +137,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     if (timelineSeekTimer !== null) clearTimeout(timelineSeekTimer);
     timelineSeekTimer = null;
     pendingTimelineSeek = null;
+    clearTimelineSeekDeadline();
     if (timelineSocket) {
       timelineSocket.close();
       timelineSocket = null;
@@ -159,6 +165,21 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     streamObjectUrl = '';
     releasing = false;
   };
+  const expectTimelineSeek = wanted => {
+    expectedTimelinePosition = wanted;
+    streamStarting = true;
+    clearTimelineSeekDeadline();
+    timelineSeekDeadline = setTimeout(() => {
+      if (disposed) return;
+      paused = true;
+      revision++;
+      release();
+      streamStarting = false;
+      video.parentElement.classList.remove('camera-player--switching');
+      status.textContent = 'Camera did not resume playback. Try seeking again.';
+      debug('seek-timeout', { position: wanted });
+    }, 15000);
+  };
   const queueTimelineSeek = wanted => {
     // Scrubbing can generate a large burst of positions. The camera only
     // needs the final one, so collapse them before they leave the browser.
@@ -170,7 +191,6 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       pendingTimelineSeek = null;
       if (disposed || paused || !Number.isFinite(position)) return;
       if (timelineSocket?.readyState !== WebSocket.OPEN) return;
-      expectedTimelinePosition = position;
       debug('seek-requested', { position });
       timelineSocket.send(JSON.stringify({ action: 'seek', position }));
     }, 60);
@@ -215,19 +235,21 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
         // the camera session is paused. Seek first, then resume, so the
         // camera never emits old-position frames into the fresh UI state.
         if (forceTimelineSeek) {
+          if (timelineSeekTimer !== null) clearTimeout(timelineSeekTimer);
+          timelineSeekTimer = null;
+          pendingTimelineSeek = null;
           offset = Math.max(0, Math.floor(time));
-          expectedTimelinePosition = wanted;
-          streamStarting = true;
+          expectTimelineSeek(wanted);
           debug('seek-requested', { position: wanted });
           timelineSocket.send(JSON.stringify({ action: 'seek', position: wanted }));
         }
         paused = false;
-        await audioContext?.resume();
+        audioContext?.resume().catch(() => {});
         timelineSocket.send(JSON.stringify({ action: 'resume' }));
         video.play().catch(() => {});
       } else {
         offset = Math.max(0, Math.floor(time));
-        streamStarting = true;
+        expectTimelineSeek(wanted);
         // Keep the media element playing while its hidden buffer is replaced.
         // Pausing here makes a successful timeline seek stop at its new point.
         queueTimelineSeek(wanted);
@@ -307,8 +329,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
               const message = JSON.parse(event.data);
               if (message.type === 'seeking') {
                 const position = Number(message.position);
-                if (Number.isFinite(position)) {
-                  expectedTimelinePosition = position;
+                if (position === expectedTimelinePosition) {
                   debug('seek-accepted', { position });
                 }
                 return;
@@ -824,6 +845,8 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     }
   };
   on(video, 'playing', () => {
+    if (timelineSeekDeadline !== null && expectedTimelinePosition !== null) return;
+    clearTimelineSeekDeadline();
     if (audioStalled) {
       audioStalled = false;
       audioContext?.resume().catch(() => {});
