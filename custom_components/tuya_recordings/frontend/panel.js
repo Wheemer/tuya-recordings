@@ -1,4 +1,4 @@
-const PANEL_BUILD = "20261129-balanced-player-spacing";
+const PANEL_BUILD = "20261201-seek-recovery";
 
 class TuyaRecordingsPanel extends HTMLElement {
   constructor() {
@@ -1192,7 +1192,7 @@ class TuyaRecordingsPanel extends HTMLElement {
     const revision = this.playbackRevision;
     try {
       this.debugPlayback("player-import", this.selectedClip);
-      const { attachCameraPlayer, CAMERA_PLAYER_BUILD } = await import('/tuya_recordings_static/camera-player.js?v=20261114-private-cache-36');
+      const { attachCameraPlayer, CAMERA_PLAYER_BUILD } = await import('/tuya_recordings_static/camera-player.js?v=20261201-seek-recovery');
       if (revision !== this.playbackRevision || !video.isConnected) return;
       this.disposePlayer?.();
       this.disposePlayer = null;

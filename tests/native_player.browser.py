@@ -476,6 +476,9 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                               this.dispatchEvent(new MessageEvent('message', {
                                 data: JSON.stringify({ type: 'seeking', position: command.position }),
                               }));
+                              this.dispatchEvent(new MessageEvent('message', {
+                                data: JSON.stringify({ type: 'seeking', position: command.position - 1 }),
+                              }));
                               // A seek can have one old native segment queued.
                               // It must not touch the fresh media pipeline.
                               setTimeout(() => this.dispatchEvent(new MessageEvent('message', {
