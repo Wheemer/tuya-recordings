@@ -1,5 +1,14 @@
 # Changelog
 
+## Tuya Recordings v0.4.15 (2026-12-01)
+
+- Ship correctly sized Home Assistant logos and keep forum artwork outside the integration's brand directory.
+
+## Tuya Recordings v0.4.14 (2026-12-01)
+
+- Prevent late responses to older timeline seeks from overriding the latest seek.
+- Clear stalled seek sessions and show a retry message if the camera does not resume playback.
+
 ## Tuya Recordings v0.4.13 (2026-11-29)
 
 - Improve SD catalog discovery, playback with audio, and seeking across recording fragments for more Tuya and Smart Life cameras.
