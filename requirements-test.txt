@@ -1,7 +1,7 @@
 homeassistant==2026.11.0
 pytest==9.2.0
 pytest-asyncio==1.5.0
-playwright==1.65.1
+playwright==1.65.2
 aiomqtt==2.5.1
 av==19.0.2
 capstone==5.0.9
