@@ -178,6 +178,7 @@ def test_browser_stream_reader_emits_a_small_fragment_without_waiting_for_64k():
 
 def test_interactive_browser_muxer_replaces_only_media_segment_on_seek():
     instances = []
+    chunks = []
 
     class SegmentMuxer:
         def __init__(self, callback):
@@ -201,7 +202,7 @@ def test_interactive_browser_muxer_replaces_only_media_segment_on_seek():
             self.finished = True
 
     muxer = NativePlaybackInteractiveBrowserMuxer(
-        lambda chunk: None,
+        chunks.append,
         muxer_factory=SegmentMuxer,
     )
     muxer.handle_event(event(NativePlaybackFrameType.STARTED, info={"generation": 1, "position": 100}))
@@ -212,7 +213,7 @@ def test_interactive_browser_muxer_replaces_only_media_segment_on_seek():
             media_info("h264", 27, key_frame=True),
         )
     )
-    muxer.handle_event(event(NativePlaybackFrameType.STARTED, info={"generation": 2, "position": 200}))
+    muxer.handle_event(event(NativePlaybackFrameType.STARTED, info={"generation": 2, "position": 100, "recovered_seek": 7}))
     muxer.finish()
 
     assert len(instances) == 2
@@ -220,6 +221,7 @@ def test_interactive_browser_muxer_replaces_only_media_segment_on_seek():
     assert len(instances[0].events) == 2
     assert instances[0].events[0]["payload"]["type"] == "started"
     assert instances[1].opened and instances[1].finished
+    assert chunks == [{"type": "seek-recovered", "seek_id": 7, "position": 100}]
 
 
 def test_browser_stream_header_carries_generation_and_camera_position():

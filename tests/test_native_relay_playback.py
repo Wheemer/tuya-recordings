@@ -30,6 +30,33 @@ ANSWER_KEY = bytes(range(16, 32))
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_connection_arbitrates_ready_lan_and_answer_deadline(monkeypatch, refused):
+    playback = session()
+    loop = asyncio.get_running_loop()
+    playback._answer = loop.create_future()
+    playback._ended = loop.create_future()
+
+    async def answer_timeout():
+        raise NativeRelayPlaybackError("Answer timed out")
+
+    async def nominate(_timeout):
+        playback._ice.is_nominated = True
+        if refused:
+            playback._fail_transport(NativeRelayPlaybackError("Camera refused"))
+
+    playback._ice = SimpleNamespace(is_nominated=False, async_wait_for_nomination=nominate)
+    monkeypatch.setattr(NativeRelayPlaybackSession, "transport_diagnostics", property(lambda _: "fixture"))
+    monkeypatch.setattr(playback, "_wait_for_answer", answer_timeout)
+    if refused:
+        with pytest.raises(NativeRelayPlaybackError, match="Camera refused"):
+            await playback._wait_for_connection()
+    else:
+        assert await playback._wait_for_connection() is None
+        assert playback._direct_control_ready
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("details", [
     "connect_state=discovery_failed, connect_error=NativeLanUnavailableError",
     "version=3.5, connect_state=socket_failed, connect_error=tinytuya_914",
@@ -129,6 +156,45 @@ async def test_completion_wakes_blocked_media_receiver():
     playback._on_control_record(encrypt_record(ANSWER_KEY, plain), ANSWER_KEY)
     with pytest.raises(relay_module.NativePlaybackCompleted):
         await asyncio.wait_for(receive, 0.1)
+@pytest.mark.asyncio
+async def test_completion_preserves_frame_dequeued_by_waiting_reader():
+    playback = session()
+    playback._connected = playback._playback_started = True
+    playback._control = object()
+    playback._ended = asyncio.get_running_loop().create_future()
+    waiting = asyncio.Event()
+
+    class CompletingQueue(asyncio.Queue):
+        async def get(self):
+            waiting.set()
+            frame = await super().get()
+            playback._playback_complete.set()
+            return frame
+
+    playback._media_frames = CompletingQueue()
+    receive = asyncio.create_task(playback.receive_frame())
+    await asyncio.wait_for(waiting.wait(), 1)
+    frame = object()
+    playback._media_frames.put_nowait(frame)
+    assert await asyncio.wait_for(receive, 1) is frame
+    with pytest.raises(relay_module.NativePlaybackCompleted):
+        await playback.receive_frame()
+
+
+@pytest.mark.asyncio
+async def test_close_wakes_pending_native_readers():
+    playback = session()
+    playback._connected = playback._playback_started = True
+    playback._stop_incomplete = True
+    playback._control = object()
+    playback._ended = asyncio.get_running_loop().create_future()
+    reader = asyncio.create_task(playback.receive_frame())
+    await asyncio.sleep(0)
+    await playback.close()
+    with pytest.raises(NativeRelayPlaybackError, match="transport closed"):
+        await asyncio.wait_for(reader, 1)
+
+
 APP_SESSION = {
     "sid": "sid",
     "ecode": "ecode",
@@ -823,6 +889,8 @@ def test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart(
                 assert not error and clips
                 assert camera["catalogDays"].get(day.isoformat())
                 client.lookback_days = 7
+                camera["recordingMonths"] = {"2026-09": ["2026-09-12", "2026-09-13", "2026-09-14"]}
+                camera["recordingMonthScans"] = {"2026-09": "2026-09-15T00:00:00+00:00"}
                 for iteration in range(3):
                     if iteration:
                         day = date(2026, 9, 15)

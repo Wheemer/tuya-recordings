@@ -147,7 +147,15 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
         async def home(request):
             return web.Response(text="<html><body></body></html>", content_type="text/html")
         app.router.add_get("/", home)
+        from custom_components.tuya_recordings.frontend import _asset_revision
+
+        revision = _asset_revision(FRONTEND)
+        for asset in ("panel", "camera-player"):
+            async def module_response(_request, filename=asset):
+                return web.FileResponse(FRONTEND / f"{filename}.js")
+            app.router.add_get(f"/tuya_recordings_static/{asset}-{revision}.js", module_response)
         app.router.add_static("/tuya_recordings_static/", FRONTEND)
+        state["revision"] = revision
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -254,8 +262,11 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
                     page.goto(base)
-                    page.evaluate("""async token => {
-                      await import('/tuya_recordings_static/panel.js');
+                    page.evaluate("""async ({token, revision}) => {
+                      await import('/tuya_recordings_static/panel-' + revision + '.js');
+                      if (!customElements.get('tuya-recordings-panel-v2-' + revision)) {
+                        throw new Error('Revision-specific panel element did not register');
+                      }
                       window.cachedEvents = [];
                       const request = async (method, path, data) => {
                         const response = await fetch(path, {method,
@@ -274,7 +285,7 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                         },
                         connection: {sendMessagePromise: data => request('POST', '/fixture/sign', data)}
                       };
-                    }""", token)
+                    }""", {"token": token, "revision": state["revision"]})
                     page.wait_for_function("""() => {
                       const image = document.querySelector('tuya-recordings-panel').shadowRoot.querySelector('.thumb img');
                       return image?.complete && image.naturalWidth > 0;
@@ -335,7 +346,7 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                     }""")
                     assert ordering == {"sameVideo": True, "sameSource": True, "revision": True,
                                         "selected": True, "progressed": True, "paused": False}, ordering
-                    assert {"20261201-seek-recovery", "20261201-seek-recovery"}.issubset(
+                    assert {"20261202-wide-timeline", "20261202-seek-reconciliation"}.issubset(
                         result["builds"]), result
                     if directory := os.environ.get("TUYA_TEST_ARTIFACT_DIR"):
                         artifacts = Path(directory)
@@ -352,6 +363,25 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                     page.wait_for_function("""() =>
                       document.querySelector('tuya-recordings-panel').shadowRoot.querySelector('video')?.currentTime > 1.25
                     """, timeout=5000)
+                    for playing in (False, True):
+                        page.evaluate("""async (playing) => {
+                          const panel = document.querySelector('tuya-recordings-panel');
+                          const video = panel.shadowRoot.querySelector('video');
+                          video.currentTime = 1.25;
+                          if (playing) await video.play();
+                          else video.pause();
+                          panel.remove();
+                          const replacement = document.createElement('tuya-recordings-panel');
+                          document.body.append(replacement);
+                          replacement.hass = panel._hass;
+                        }""", playing)
+                        page.wait_for_function("""(playing) => {
+                          const panel = document.querySelector('tuya-recordings-panel');
+                          const video = panel.shadowRoot.querySelector('video');
+                          return panel.selectedClip?.start === 100 && video &&
+                            (playing ? !video.paused && video.currentTime > 1.25 :
+                              video.paused && Math.abs(video.currentTime - 1.25) < 0.1);
+                        }""", arg=playing, timeout=5000)
                     page.evaluate("""async () => {
                       const panel = document.querySelector('tuya-recordings-panel');
                       const clip = panel.data.cameras[0].clips.find(clip => clip.start === 200);

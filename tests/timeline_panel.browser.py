@@ -229,23 +229,43 @@ def main() -> None:
                 """async () => {
                   const panel = document.createElement('tuya-recordings-panel');
                   const calls = [];
-                  const stale = {on_demand: true, selected_date: '2026-09-21', stats: {cache_only: false}, cameras: [{
+                  const start = Date.parse('2026-09-21T04:00:00Z') / 1000;
+                  const stale = {on_demand: true, selected_date: '2026-09-21', day_start: start, day_end: start + 86400, stats: {cache_only: false}, cameras: [{
                     dev_id: 'fixture', name: 'Front garden', online: true,
                     playback_mode: 'timeline', clips: [], dates: ['2026-09-20'],
                     recording_ranges: [{dev_id: 'fixture', date: '2026-09-20', start: 1789963078, end: 1789963115, playback_url: '/old'}],
                   }]};
+                  let releaseSecond;
+                  const second = new Promise(resolve => { releaseSecond = resolve; });
+                  let secondStarted;
+                  const waitingForSecond = new Promise(resolve => { secondStarted = resolve; });
                   panel._hass = {
                     locale: {language: 'en', time_format: '12'},
                     states: {'switch.tuya_recordings_pause_camera_activity': {state: 'off'}},
-                    callApi: async (method, path) => { calls.push(path); return structuredClone(stale); },
+                    callApi: async (method, path) => {
+                      calls.push(path);
+                      if (calls.length === 2) {
+                        secondStarted();
+                        await second;
+                      }
+                      return structuredClone(stale);
+                    },
                     connection: {sendMessagePromise: async message => ({path: message.path})},
                   };
                   document.body.append(panel);
-                  await panel.loadData();
+                  const request = panel.loadData();
+                  await waitingForSecond;
+                  const firstPaint = Boolean(panel.shadowRoot.querySelector('.timeline-view')) &&
+                    !panel.shadowRoot.textContent.includes('Loading recordings...');
+                  releaseSecond();
+                  await request;
+                  const emptyViewer = Boolean(panel.shadowRoot.querySelector('.timeline-empty-player'));
+                  panel.camera.recording_ranges[0].end = start + 10;
+                  const crossesMidnight = panel.recordingRanges.length === 1;
                   return {
                     calls,
                     selectedDate: panel.selectedDate,
-                    emptyViewer: Boolean(panel.shadowRoot.querySelector('.timeline-empty-player')),
+                    emptyViewer, crossesMidnight, firstPaint,
                   };
                 }"""
             )
@@ -393,7 +413,7 @@ def main() -> None:
                   const page = root.querySelector('.page').getBoundingClientRect();
                   const player = root.querySelector('.timeline-player').getBoundingClientRect();
                   const timeline = root.querySelector('.timeline-shell').getBoundingClientRect();
-                  return {pageHeight: page.height, playerTop: player.top, playerBottom: player.bottom, timelineTop: timeline.top, documentWidth: document.documentElement.scrollWidth, aligned: player.left === timeline.left && player.width === timeline.width};
+                  return {pageHeight: page.height, playerTop: player.top, playerBottom: player.bottom, playerWidth: player.width, timelineTop: timeline.top, documentWidth: document.documentElement.scrollWidth, aligned: player.left === timeline.left && player.width === timeline.width};
                 }"""
             )
             calendar_report = page.evaluate(
@@ -401,18 +421,33 @@ def main() -> None:
                   const panel = document.querySelector('tuya-recordings-panel');
                   panel.selectedDate = '2026-09-21';
                   panel.calendarMonth = '2026-09';
-                  panel.calendarOpen = true;
+                  panel.calendarOpen = false;
+                  const loadData = panel.loadData;
+                  panel.loadData = async () => {};
                   panel.render();
                   const root = panel.shadowRoot;
-                  return {
+                  root.querySelector('#date').click();
+                  const result = {
+                    chevron: root.querySelector('#date ha-icon').getAttribute('icon'),
                     availableDays: [...root.querySelectorAll('.calendar-day.has-recordings')].map(item => item.dataset.date),
                     selected: root.querySelector('.calendar-day.selected')?.dataset.date,
                     dialog: Boolean(root.querySelector('.calendar-popover[role="dialog"]')),
                   };
+                  root.querySelector('.calendar-popover').click();
+                  result.staysOpenInside = panel.calendarOpen;
+                  document.body.click();
+                  result.closesOutside = !root.querySelector('.calendar-popover');
+                  root.querySelector('#date').click();
+                  root.querySelector('.calendar-day[data-date="2026-09-20"]').click();
+                  result.selectsDate = panel.selectedDate === '2026-09-20' && !panel.calendarOpen;
+                  panel.selectedDate = '2026-09-21';
+                  panel.loadData = loadData;
+                  panel.render();
+                  return result;
                 }"""
             )
             redraw_player_report = page.evaluate(
-                """() => {
+                """async () => {
                   const panel = document.querySelector('tuya-recordings-panel');
                   panel.afterRender = () => {};
                   panel.selectedClip = {...panel.recordingRanges[0], signed_playback_url: '/fixture'};
@@ -425,9 +460,24 @@ def main() -> None:
                   player.append(document.createElement('player-connection-probe'));
                   panel.playerRevision = panel.playbackRevision;
                   panel.calendarOpen = !panel.calendarOpen;
-                  panel.render();
+                  const previousCall = panel._hass.callApi;
+                  const marker = {start: panel.recordingRanges[0].start + 1, ai_code: 'person'};
+                  panel._hass.callApi = async () => ({
+                    cameras: [{dev_id: panel.selectedCamera, ai_detections: [marker]}],
+                    notification_refresh_pending: false,
+                    catalog_refresh_pending: false,
+                  });
+                  await panel.refreshActiveMarkers();
+                  let finishOldRequest;
+                  panel._hass.callApi = () => new Promise(resolve => { finishOldRequest = resolve; });
+                  const oldRequest = panel.refreshActiveMarkers();
+                  ++panel.dataLoadRevision;
+                  finishOldRequest({cameras: [{dev_id: panel.selectedCamera, ai_detections: []}]});
+                  await oldRequest;
+                  panel._hass.callApi = previousCall;
                   return {same: panel.shadowRoot.querySelector('.camera-player') === player,
-                    connected: player.isConnected, disconnected};
+                    connected: player.isConnected, disconnected,
+                    markersUpdated: Boolean(panel.shadowRoot.querySelector('.person-detection-marker[aria-label^="Person detection at"]'))};
                 }"""
             )
             calendar_race_report = page.evaluate(
@@ -468,8 +518,133 @@ def main() -> None:
                     dates:panel.data.cameras[0].dates};
                 }"""
             )
+            restored_navigation = page.evaluate("""async () => {
+              const previous = document.querySelector('tuya-recordings-panel');
+              previous.remove();
+              const start = Date.parse('2026-09-21T00:00:00Z') / 1000;
+              const data = {entry_id: 'account', on_demand: true, selected_date: '2026-09-21',
+                day_start: start, day_end: start + 86400, cameras: [
+                  {dev_id: 'fixture', name: 'Camera', playback_mode: 'timeline', recording_ranges: [], dates: []}
+                ]};
+              sessionStorage.setItem('tuya-recordings.navigation.v1', JSON.stringify({
+                account: 'account', camera: 'fixture', date: '2026-09-21', time: start + 42000, zoom: 4
+              }));
+              const panel = document.createElement('tuya-recordings-panel');
+              const requests = [];
+              panel._hass = {states: {}, callApi: async (_, path) => {requests.push(path); return data;}};
+              document.body.append(panel);
+              await panel.loadData();
+              window.dispatchEvent(new Event('pagehide'));
+              return {
+                requests, zoom: panel.timelineZoom, position: Math.round(panel.timeline.getTime() - start),
+                playing: Boolean(panel.selectedClip),
+                savedTime: JSON.parse(sessionStorage.getItem('tuya-recordings.navigation.v1')).time - start,
+              };
+            }""")
+            playback_reload = page.evaluate("""async () => {
+              const start = Date.parse('2026-09-21T00:00:00Z') / 1000;
+              const date = '2026-09-21';
+              const range = {dev_id: 'fixture', start: start + 100, end: start + 160, duration: 60,
+                playback_url: '/api/tuya_recordings/timeline/fixture', stream_transport: 'native'};
+              const data = {entry_id: 'account', on_demand: true, selected_date: date,
+                day_start: start, day_end: start + 86400, cameras: [
+                  {dev_id: 'fixture', name: 'Camera', playback_mode: 'timeline', recording_ranges: [range]}
+                ]};
+              const results = [];
+              for (const playing of [false, true]) {
+                document.querySelector('tuya-recordings-panel')?.remove();
+                sessionStorage.setItem('tuya-recordings.navigation.v1', JSON.stringify({
+                  account: 'account', camera: 'fixture', date, time: start + 300, zoom: 4,
+                  playback: {start: range.start, end: range.end, time: start + 127, playing},
+                }));
+                const panel = document.createElement('tuya-recordings-panel');
+                panel._hass = {states: {}, callApi: async () => data};
+                const positions = [];
+                panel.signPath = async (path) => {
+                  const position = new URL(path, location.href).searchParams.get('position');
+                  if (position !== null) {
+                    positions.push(Number(position) - start);
+                    return new Promise(() => {});
+                  }
+                  return path;
+                };
+                document.body.append(panel);
+                await panel.loadData();
+                for (let i = 0; i < 100 && !panel.disposePlayer; i++) {
+                  await new Promise(resolve => setTimeout(resolve, 10));
+                }
+                window.dispatchEvent(new Event('pagehide'));
+                const saved = JSON.parse(sessionStorage.getItem('tuya-recordings.navigation.v1')).playback;
+                results.push({playing: saved?.playing, time: saved?.time - start, positions: [...positions]});
+                if (!playing) {
+                  panel.shadowRoot.querySelector('video').click();
+                  results.push([...positions]);
+                }
+              }
+              document.querySelector('tuya-recordings-panel')?.remove();
+              return results;
+            }""")
+            continuous_navigation = page.evaluate("""async () => {
+              const panel = document.createElement('tuya-recordings-panel');
+              const clicks = [];
+              const start = Date.parse('2026-03-08T05:00:00Z') / 1000;
+              const snapshot = (date, dayStart, seconds) => ({
+                entry_id: 'axis', selected_date: date, day_start: dayStart, day_end: dayStart + seconds,
+                time_zone: 'America/New_York', on_demand: true, continuous_timeline: true,
+                cameras: [{dev_id: 'axis-camera', name: 'Axis', playback_mode: 'timeline',
+                  recording_ranges: [], ai_detections: [], dates: ['2026-03-07', '2026-03-08']}],
+              });
+              panel._hass = {states: {}, callApi: async (_, path) => {
+                clicks.push(path);
+                return snapshot('2026-03-07', start - 86400, 86400);
+              }};
+              panel.selectedAccount = 'axis';
+              panel.selectedCamera = 'axis-camera';
+              panel.selectedDate = '2026-03-08';
+              panel.timelineZoom = 1;
+              panel.data = snapshot('2026-03-08', start, 23 * 3600);
+              panel.rememberTimelineDay(panel.data);
+              panel.timelineAnchor = {camera: 'axis-camera', date: '2026-03-08', time: start + 600};
+              document.body.append(panel);
+              const ruler = panel.shadowRoot.querySelector('#recording-timeline');
+              const x = ruler.getBoundingClientRect().x + ruler.clientWidth / 2;
+              const move = (target, type, dx) => target.dispatchEvent(new PointerEvent(type, {
+                bubbles: true, composed: true, clientX: x + dx, pointerId: 17, button: 0,
+              }));
+              const dstHours = panel.timelineDayBounds('2026-03-08').duration / 3600;
+              move(ruler, 'pointerdown', 0);
+              move(window, 'pointermove', 40);
+              const during = {date: panel.selectedDate, calls: clicks.length,
+                sameRuler: ruler === panel.shadowRoot.querySelector('#recording-timeline'),
+                labelChanged: panel.shadowRoot.querySelector('#date span').textContent === panel.formatDisplayDate('2026-03-07')};
+              move(window, 'pointerup', 40);
+              await new Promise(resolve => setTimeout(resolve, 0));
+              return {during, dstHours, clicks, settledDate: panel.selectedDate,
+                delta: Math.round(panel.timeline.getTime() - start)};
+            }""")
             browser.close()
         assert not errors, errors
+        assert continuous_navigation["during"]["date"] == "2026-03-07", continuous_navigation
+        assert continuous_navigation["during"]["labelChanged"] is True
+        assert continuous_navigation["during"]["calls"] == 0
+        assert continuous_navigation["during"]["sameRuler"] is True
+        assert continuous_navigation["dstHours"] == 23
+        assert continuous_navigation["clicks"] == ["tuya_recordings/panel?entry_id=axis&camera=axis-camera&date=2026-03-07"]
+        assert continuous_navigation["settledDate"] == "2026-03-07"
+        assert abs(continuous_navigation["delta"] + 600) <= 40
+        assert restored_navigation["requests"] == [
+            "tuya_recordings/panel?cache_only=1&entry_id=account&camera=fixture&date=2026-09-21",
+            "tuya_recordings/panel?entry_id=account&camera=fixture&date=2026-09-21",
+        ]
+        assert restored_navigation["zoom"] == 4
+        assert abs(restored_navigation["position"] - 42000) <= 4
+        assert abs(restored_navigation["savedTime"] - 42000) <= 4
+        assert not restored_navigation["playing"]
+        assert playback_reload == [
+            {"playing": False, "time": 127, "positions": []},
+            [127],
+            {"playing": True, "time": 127, "positions": [127]},
+        ], playback_reload
         assert calendar_race_report["selected"] == "2026-11-01", calendar_race_report
         assert calendar_race_report["responseDate"] == "2026-11-01", calendar_race_report
         assert len(calendar_race_report["calls"]) == 2, calendar_race_report
@@ -477,7 +652,7 @@ def main() -> None:
         assert not calendar_race_report["loading"], calendar_race_report
         assert "Could not refresh recordings" in calendar_race_report["status"]
         assert calendar_race_report["dates"] == ["2026-11-03", "2026-11-01"]
-        assert redraw_player_report == {"same": True, "connected": True, "disconnected": 0}
+        assert redraw_player_report == {"same": True, "connected": True, "disconnected": 0, "markersUpdated": True}
         assert report["timelineItems"] == 2
         assert persistent_player == {
             "samePlayer": True,
@@ -494,9 +669,10 @@ def main() -> None:
         assert report["emptyDayKeepsViewer"] is True
         assert report["timelineRight"] <= report["viewportWidth"] + 1
         assert report["documentWidth"] <= report["viewportWidth"]
-        assert 620 <= desktop_player_width <= 625
+        assert desktop_player_width == 760
         assert desktop_geometry["aligned"]
         assert compact_desktop_geometry["aligned"]
+        assert compact_desktop_geometry["playerWidth"] >= 700, compact_desktop_geometry
         assert desktop_geometry["pageHeight"] <= 720, desktop_geometry
         assert 0 <= desktop_geometry["timelineTop"] - desktop_geometry["playerBottom"] <= 10
         assert compact_desktop_geometry["pageHeight"] <= 600, compact_desktop_geometry
@@ -506,6 +682,10 @@ def main() -> None:
             "availableDays": ["2026-09-21"],
             "selected": "2026-09-21",
             "dialog": True,
+            "chevron": "mdi:chevron-down",
+            "staysOpenInside": True,
+            "closesOutside": True,
+            "selectsDate": True,
         }
         assert drag_report["dragging"] == ""
         assert drag_report["releasedOutside"] is True
@@ -536,13 +716,15 @@ def main() -> None:
         assert "Recorded video" in report["text"]
         assert "Recorded video" in report["text"]
         assert stale_report["calls"] == [
-            "tuya_recordings/panel?",
+            "tuya_recordings/panel?cache_only=1",
             "tuya_recordings/panel?camera=fixture&date=2026-09-21",
         ]
         assert stale_report["selectedDate"] == "2026-09-21"
         assert stale_report["emptyViewer"] is True
+        assert stale_report["crossesMidnight"] is True
+        assert stale_report["firstPaint"] is True
         assert initial_time_report["stale"] == initial_time_report["staleExpected"]
-        assert abs(initial_time_report["recent"] - initial_time_report["now"]) < 2
+        assert abs(initial_time_report["recent"] - (initial_time_report["now"] - 120)) < 2
         print(json.dumps(report, sort_keys=True))
     finally:
         server.shutdown()

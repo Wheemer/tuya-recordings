@@ -280,7 +280,8 @@ def test_playback_catalog_timeout_or_cancel_does_not_send_start(cancel):
 
 
 @pytest.mark.parametrize("next_day", [12, 13])
-def test_catalog_is_reused_for_seeks_and_new_ranges_are_queried_only_after_stop(next_day):
+@pytest.mark.parametrize("missing_position", [False, True])
+def test_catalog_is_reused_for_seeks_and_new_ranges_are_queried_only_after_stop(next_day, missing_position):
     from custom_components.tuya_recordings.lib.native_v4 import NativeV4CatalogPage, NativeV4Recording
 
     class Timeline(Playback):
@@ -291,7 +292,7 @@ def test_catalog_is_reused_for_seeks_and_new_ranges_are_queried_only_after_stop(
         async def query_recordings(self, day):
             assert not self._playback_started
             self.operations.append(("query", day.day))
-            start = 100 if sum(op[0] == "query" for op in self.operations) == 1 else 200
+            start = 100 if missing_position or sum(op[0] == "query" for op in self.operations) == 1 else 200
             return NativeV4CatalogPage(1, 0, "", 1, 1, 1, (NativeV4Recording(start, start + 10),))
 
         async def start(self, **kwargs):
@@ -312,14 +313,17 @@ def test_catalog_is_reused_for_seeks_and_new_ranges_are_queried_only_after_stop(
     commands.put(("seek", replace(request, play_time=105)))
     # Pause breaks seek coalescing, allowing both seeks to be exercised.
     commands.put(("pause", None))
-    commands.put(("seek", replace(request, start=200, end=210, play_time=205, catalog_day=date(2026, 11, next_day))))
+    commands.put(("seek", replace(request, start=200, end=210, play_time=205, catalog_day=date(2026, 11, next_day), seek_id=7)))
     commands.put(("stop", None))
     playback.pause = lambda: asyncio.sleep(0)
-    asyncio.run(runtime._interactive_connected(playback, request, lambda event: None, commands))
+    events = []
+    asyncio.run(runtime._interactive_connected(playback, request, events.append, commands))
     assert playback.operations == [
         ("query", 12), ("start", 100), ("seek", 105), ("stop", None),
-        ("query", next_day), ("start", 205), ("stop", None),
+        ("query", next_day), ("start", 105 if missing_position else 205), ("stop", None),
     ]
+    recovery = [event["payload"]["info"] for event in events if (event["payload"].get("info") or {}).get("recovered_seek")]
+    assert [info["recovered_seek"] for info in recovery] == ([7] if missing_position else [])
 
 
 @pytest.mark.parametrize("kind", ["clip", "timeline", "day", "month", "events", "thumbnail"])

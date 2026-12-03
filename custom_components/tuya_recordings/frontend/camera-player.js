@@ -1,6 +1,6 @@
 import './vendor/plyr/plyr.min.js';
 
-export const CAMERA_PLAYER_BUILD = '20261201-seek-recovery';
+export const CAMERA_PLAYER_BUILD = '20261202-seek-reconciliation';
 
 // Plyr owns presentation; camera seeks remain signed, serialized server requests.
 export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
@@ -18,6 +18,9 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
   let timelineSeekTimer = null;
   let pendingTimelineSeek = null;
   let timelineSeekDeadline = null;
+  let nextSeekId = 0;
+  let activeSeekId = null;
+  let recoveredSeekId = null;
   let streamObjectUrl = '';
   let audioContext = null;
   let audioGain = null;
@@ -51,12 +54,17 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
   // timeline endpoint; an older in-memory backend still supplies clip URLs.
   const continuous = options.mode === 'timeline' && initialClip.playback_url.includes('/timeline/');
   const initialOffset = Math.max(0, Number(options.initialOffset) || 0);
+  if (!clip.cached) {
+    offset = initialOffset;
+    paused = !options.autoplay;
+  }
   const debug = (phase, detail = null) => options.debug?.({ phase, ...(detail || {}) });
   debug('initialize', {player_build: CAMERA_PLAYER_BUILD, cached: Boolean(clip.cached),
     readyState: video.readyState, hasSource: Boolean(video.getAttribute('src'))});
   let streamTransport = clip.cached ? 'file' : (clip.stream_transport || 'native');
   let isControlledStream = streamTransport === 'native' && !clip.cached;
   const selectClip = nextClip => {
+    if (continuous && timelineSocket?.readyState === WebSocket.OPEN) offset += clip.start - nextClip.start;
     clip = nextClip;
     streamTransport = clip.cached ? 'file' : (clip.stream_transport || 'native');
     isControlledStream = streamTransport === 'native' && !clip.cached;
@@ -137,6 +145,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     if (timelineSeekTimer !== null) clearTimeout(timelineSeekTimer);
     timelineSeekTimer = null;
     pendingTimelineSeek = null;
+    activeSeekId = null;
     clearTimelineSeekDeadline();
     if (timelineSocket) {
       timelineSocket.close();
@@ -166,9 +175,11 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     releasing = false;
   };
   const expectTimelineSeek = wanted => {
+    activeSeekId = ++nextSeekId;
     expectedTimelinePosition = wanted;
     streamStarting = true;
     clearTimelineSeekDeadline();
+    // Leave room for stop, catalog refresh, native start, and first video.
     timelineSeekDeadline = setTimeout(() => {
       if (disposed) return;
       paused = true;
@@ -178,7 +189,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       video.parentElement.classList.remove('camera-player--switching');
       status.textContent = 'Camera did not resume playback. Try seeking again.';
       debug('seek-timeout', { position: wanted });
-    }, 15000);
+    }, 75000);
   };
   const queueTimelineSeek = wanted => {
     // Scrubbing can generate a large burst of positions. The camera only
@@ -192,7 +203,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       if (disposed || paused || !Number.isFinite(position)) return;
       if (timelineSocket?.readyState !== WebSocket.OPEN) return;
       debug('seek-requested', { position });
-      timelineSocket.send(JSON.stringify({ action: 'seek', position }));
+      timelineSocket.send(JSON.stringify({ action: 'seek', position, seek_id: activeSeekId }));
     }, 60);
   };
   const pause = () => {
@@ -238,17 +249,15 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           if (timelineSeekTimer !== null) clearTimeout(timelineSeekTimer);
           timelineSeekTimer = null;
           pendingTimelineSeek = null;
-          offset = Math.max(0, Math.floor(time));
           expectTimelineSeek(wanted);
           debug('seek-requested', { position: wanted });
-          timelineSocket.send(JSON.stringify({ action: 'seek', position: wanted }));
+          timelineSocket.send(JSON.stringify({ action: 'seek', position: wanted, seek_id: activeSeekId }));
         }
         paused = false;
         audioContext?.resume().catch(() => {});
         timelineSocket.send(JSON.stringify({ action: 'resume' }));
         video.play().catch(() => {});
       } else {
-        offset = Math.max(0, Math.floor(time));
         expectTimelineSeek(wanted);
         // Keep the media element playing while its hidden buffer is replaced.
         // Pausing here makes a successful timeline seek stop at its new point.
@@ -327,11 +336,36 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           if (typeof event.data === 'string') {
             try {
               const message = JSON.parse(event.data);
-              if (message.type === 'seeking') {
+              if (message.type === 'seeking' || message.type === 'seek-recovered') {
+                if (message.type === 'seeking' && message.seek_id != null && message.seek_id === recoveredSeekId) return;
                 const position = Number(message.position);
-                if (position === expectedTimelinePosition) {
-                  debug('seek-accepted', { position });
+                if (expectedTimelinePosition !== null && Number.isFinite(position) && (message.seek_id == null
+                  ? position === expectedTimelinePosition : message.seek_id === activeSeekId)) {
+                  expectedTimelinePosition = position;
+                  if (message.type === 'seek-recovered') {
+                    recoveredSeekId = activeSeekId;
+                    status.textContent = 'No recording at that time. Resuming previous recording.';
+                  }
+                  options.onSeekResolved?.(position);
+                  debug(message.type === 'seek-recovered' ? 'seek-recovered' : 'seek-accepted', { position });
                 }
+                return;
+              }
+              if (message.type === 'command-rejected') {
+                if (message.action === 'seek' && message.seek_id !== activeSeekId) return;
+                if (message.action === 'seek' && message.seek_id === activeSeekId) {
+                  expectedTimelinePosition = null;
+                  activeSeekId = null;
+                  clearTimelineSeekDeadline();
+                  streamStarting = false;
+                  setLoading(false);
+                  video.parentElement.classList.remove('camera-player--switching');
+                  if (!paused) aacElement?.play().catch(() => {});
+                  const resumedAt = clip.start + position();
+                  options.onSeekResolved?.(resumedAt);
+                  options.onPosition?.(resumedAt);
+                }
+                status.textContent = message.message || 'Camera command was not accepted';
                 return;
               }
               if (message.type === 'error') fail(new Error(message.message || 'Timeline playback failed'));
@@ -569,7 +603,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           if (!activeMediaEpoch) return;
           debug('stream-reset');
         }
-        if (continuous) offset = Math.max(0, segmentPosition - clip.start);
+        if (continuous) offset = segmentPosition - clip.start;
         if (!activeMediaEpoch) activeMediaEpoch = mediaEpoch;
         magicRead = true;
         debug('stream-header', { generation, position: segmentPosition });
@@ -811,7 +845,8 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
   });
   debug('controls-ready', {enhanced: Boolean(player.supported?.ui)});
   const controller = new AbortController();
-  const on = (target, event, callback) => target.addEventListener(event, callback, { signal: controller.signal });
+  const on = (target, event, callback, settings) =>
+    target.addEventListener(event, callback, { ...settings, signal: controller.signal });
   on(video, 'loadedmetadata', () => debug('metadata', {
     transport: streamTransport, duration: Number.isFinite(video.duration) ? video.duration : null,
     width: video.videoWidth, height: video.videoHeight, readyState: video.readyState,
@@ -941,15 +976,24 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     status.textContent = 'Playback unavailable: ' + (video.error?.message || 'video error');
   });
   if (clip.cached) {
-    debug('cached-play-request');
-    video.play().catch(error => {
-      if (disposed) return;
-      const blocked = error?.name === 'NotAllowedError';
-      debug(blocked ? 'play-blocked' : 'play-failed', {
-        transport: 'file', name: error?.name || 'Error', code: video.error?.code || null,
+    const startCached = () => {
+      if (initialOffset) video.currentTime = Math.min(initialOffset, video.duration);
+      if (!options.autoplay) {
+        status.textContent = 'Paused';
+        return;
+      }
+      debug('cached-play-request');
+      video.play().catch(error => {
+        if (disposed) return;
+        const blocked = error?.name === 'NotAllowedError';
+        debug(blocked ? 'play-blocked' : 'play-failed', {
+          transport: 'file', name: error?.name || 'Error', code: video.error?.code || null,
+        });
+        status.textContent = blocked ? 'Tap play to start' : 'Playback unavailable: ' + messageFor(error);
       });
-      status.textContent = blocked ? 'Tap play to start' : 'Playback unavailable: ' + messageFor(error);
-    });
+    };
+    if (initialOffset && video.readyState < 1) on(video, 'loadedmetadata', startCached, { once: true });
+    else startCached();
   } else if (options.autoplay) {
     resume(initialOffset);
   }
@@ -963,6 +1007,10 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     }
   };
   dispose.pause = pause;
+  dispose.snapshot = () => ({
+    time: clip.start + (clip.cached && video.readyState < 1 ? initialOffset : position()),
+    playing: !video.ended && (isControlledStream ? !paused : !video.paused),
+  });
   dispose.playClip = (nextClip, time = 0) => {
     if (disposed) return;
     selectClip(nextClip);

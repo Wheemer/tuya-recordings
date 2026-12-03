@@ -1616,20 +1616,23 @@ class NativeRelayPlaybackSession:
         self._require_connected()
         if not self._playback_started:
             raise NativeRelayPlaybackError("Playback has not started")
-        if self._ended is not None and self._ended.done():
-            raise self._ended.result()
+        failure = self._ended
+        if failure is None:
+            raise NativeRelayPlaybackError("Native IMM transport is unavailable")
+        if failure.done():
+            raise failure.result()
         try:
             return self._media_frames.get_nowait()
         except asyncio.QueueEmpty:
             pass
         if self._playback_complete.is_set():
             raise NativePlaybackCompleted
-        receive = asyncio.create_task(self._receive_or_transport_failure(self._media_frames))
+        receive = asyncio.create_task(self._media_frames.get())
         complete = asyncio.create_task(self._playback_complete.wait())
         try:
-            done, _ = await asyncio.wait((receive, complete), return_when=asyncio.FIRST_COMPLETED)
-            if self._ended is not None and self._ended.done():
-                raise self._ended.result()
+            done, _ = await asyncio.wait((receive, complete, failure), return_when=asyncio.FIRST_COMPLETED)
+            if failure.done():
+                raise failure.result()
             if receive in done:
                 return receive.result()
             # Preserve media already received when the control callback fires.
@@ -1702,6 +1705,7 @@ class NativeRelayPlaybackSession:
                 await _bounded_cleanup(self.stop())
         self._closed = True
         self._connected = False
+        self._fail_transport(NativeRelayPlaybackError("Native IMM transport closed"))
         self._lan_answers_alive = False
         self._mqtt_answers_alive = False
         failures = []
@@ -1803,18 +1807,19 @@ class NativeRelayPlaybackSession:
         answer_task = asyncio.create_task(self._wait_for_answer())
         direct_task = asyncio.create_task(self._ice.async_wait_for_nomination(_ANSWER_TIMEOUT_SECONDS))
         try:
-            done, _ = await asyncio.wait((answer_task, direct_task), return_when=asyncio.FIRST_COMPLETED)
-            if answer_task in done:
-                return answer_task.result()
-            if direct_task.exception() is None and getattr(self._ice, "is_nominated", False) is True:
-                if self._ended.done():
-                    raise self._ended.result()
-                if self._answer.done():
-                    return self._answer.result()
+            await asyncio.wait((answer_task, direct_task, self._ended), return_when=asyncio.FIRST_COMPLETED)
+            if self._ended.done():
+                raise self._ended.result()
+            if self._answer.done():
+                return self._answer.result()
+            if getattr(self._ice, "is_nominated", False) is True:
                 self._direct_control_ready = True
                 _LOGGER.debug("Native LAN control ready before SDP answer: %s", self.transport_diagnostics)
                 return None
-            return await answer_task
+            done, _ = await asyncio.wait((answer_task, self._ended), return_when=asyncio.FIRST_COMPLETED)
+            if self._ended in done:
+                raise self._ended.result()
+            return answer_task.result()
         finally:
             for task in (answer_task, direct_task):
                 if not task.done():

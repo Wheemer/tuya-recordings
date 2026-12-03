@@ -440,7 +440,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                       const pausedSeek = decode(encodedStreams.paused_seek);
                       window.timelineResponses = [
                         {data: fresh, delay: 20},
-                        {data: later, delay: 20},
+                        {data: later, delay: 20, position: 501},
                         // The camera can finish the first seek after a newer
                         // scrub position was already requested.
                         {data: rapidOld, delay: 200},
@@ -472,19 +472,19 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                           const command = JSON.parse(payload);
                           window.timelineActions.push(command);
                           if (command.action === 'seek') {
+                            const response = window.timelineResponses.shift();
                             queueMicrotask(() => {
                               this.dispatchEvent(new MessageEvent('message', {
-                                data: JSON.stringify({ type: 'seeking', position: command.position }),
+                                data: JSON.stringify({ type: 'seeking', position: response?.position ?? command.position, seek_id: command.seek_id }),
                               }));
                               this.dispatchEvent(new MessageEvent('message', {
-                                data: JSON.stringify({ type: 'seeking', position: command.position - 1 }),
+                                data: JSON.stringify({ type: 'seeking', position: command.position - 1, seek_id: command.seek_id - 1 }),
                               }));
                               // A seek can have one old native segment queued.
                               // It must not touch the fresh media pipeline.
                               setTimeout(() => this.dispatchEvent(new MessageEvent('message', {
                                 data: stale.buffer.slice(0),
                               })), 5);
-                              const response = window.timelineResponses.shift();
                               if (response) {
                                 setTimeout(() => this.dispatchEvent(new MessageEvent('message', {
                                   data: response.data.buffer.slice(0),
@@ -593,11 +593,11 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                         end: 503,
                         playback_url: '/timeline',
                         stream_transport: 'native',
-                      }, 1);
+                      }, 0);
                     }"""
                 )
                 page.wait_for_function(
-                    """() => window.timelineActions.at(-1)?.position === 501
+                    """() => window.timelineActions.at(-1)?.position === 500
                       && window.timelineDebug.some(event => event.phase === 'stream-header'
                         && event.generation === 3 && event.position === 501)
                       && document.querySelector('video').currentTime > 0.2""",
@@ -796,16 +796,20 @@ def main(audio_codec: str = "pcm_s16le") -> None:
     assert timeline["progress"] is False
     assert timeline["socketCount"] == 1
     assert timeline["samePlayerAfterSeek"] is True
-    assert [item for item in timeline["actions"] if item["action"] == "seek"] == [
+    seeks = [item for item in timeline["actions"] if item["action"] == "seek"]
+    seek_ids = [item["seek_id"] for item in seeks]
+    assert seek_ids == sorted(set(seek_ids))
+    assert [{k: v for k, v in item.items() if k != "seek_id"} for item in seeks] == [
         {"action": "seek", "position": 502},
-        {"action": "seek", "position": 501},
+        {"action": "seek", "position": 500},
         {"action": "seek", "position": 500},
         {"action": "seek", "position": 502},
     ]
     assert paused_seek_actions[-2:] == [
-        {"action": "seek", "position": 501},
+        {"action": "seek", "position": 501, "seek_id": paused_seek_actions[-2]["seek_id"]},
         {"action": "resume"},
     ]
+    assert paused_seek_actions[-2]["seek_id"] > seek_ids[-1]
     assert any(event["phase"] == "seek-requested" and event["position"] == 502 for event in timeline["debug"])
     assert any(event["phase"] == "segment-discarded" and event["position"] == 501 for event in timeline["debug"])
     assert any(event["phase"] == "stream-header" and event["generation"] == 2 and event["position"] == 502 for event in timeline["debug"])

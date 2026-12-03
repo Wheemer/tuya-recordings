@@ -4,6 +4,7 @@ import asyncio
 import logging
 import queue
 import threading
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,9 +16,11 @@ from homeassistant.components import http
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 
 from .client import TuyaRecordingsAuthError, TuyaRecordingsClient
 from .lib.commands import CameraWorkBusy, CameraWorkCancelled
+from .lib.notification_history import PersonHistoryIncomplete
 from .const import (
     DATA_INTERACTIVE_PLAYBACK_ACTIVE,
     DOMAIN,
@@ -86,7 +89,8 @@ class _TimelineCommands(queue.Queue):
             self.not_empty.notify()
 
 
-def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_root: Path = Path("/media")) -> dict[str, Any]:
+def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_root: Path = Path("/media"),
+                     timeline_bounds: tuple[int, int] | None = None) -> dict[str, Any]:
     """Build panel data with private cache URLs independent of media mappings.
 
     media_root is retained for callers using the older helper signature.
@@ -94,8 +98,8 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
     cameras: list[dict[str, Any]] = []
     stats: dict[str, Any] = _empty_stats(client)
     storage_root = getattr(client, "media_storage_path", None)
-    video_files = _ready_file_sizes(Path(storage_root) / "videos", "*.mp4") if storage_root else None
-    thumbnail_files = _ready_file_sizes(Path(storage_root) / "thumbs", "*.jpg") if storage_root else None
+    video_files = _ready_file_sizes(Path(storage_root) / "videos", "*.mp4") if storage_root and timeline_bounds is None else None
+    thumbnail_files = _ready_file_sizes(Path(storage_root) / "thumbs", "*.jpg") if storage_root and timeline_bounds is None else None
     cloud_activity_paused = bool(getattr(client, "cloud_activity_paused", False))
     media_cache_only = bool(getattr(client, "media_sync_enabled", False))
     playback_mode = "clips" if media_cache_only else "timeline"
@@ -133,17 +137,23 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
             clip_date = str(clip.get("date") or "")
             if not start or not end or not clip_date:
                 continue
+            if timeline_bounds is not None:
+                dates.add(clip_date)
+                if start >= timeline_bounds[1] or end <= timeline_bounds[0]:
+                    continue
             stats["indexed_clips"] += 1
             camera_stats["indexed_clips"] += 1
-            clip_path = client.clip_path(dev_id, start, end)
-            thumbnail_path = client.thumbnail_path(dev_id, start, end)
-            clip_candidate = video_files is None or clip_path in video_files
-            clip_cached = clip_candidate and _clip_ready(client, dev_id, start, end, clip_path)
-            thumbnail_cached = media_cache_only and (
-                thumbnail_path in thumbnail_files
-                if thumbnail_files is not None
-                else _path_ready(thumbnail_path)
-            )
+            clip_cached = thumbnail_cached = False
+            if timeline_bounds is None:
+                clip_path = client.clip_path(dev_id, start, end)
+                thumbnail_path = client.thumbnail_path(dev_id, start, end)
+                clip_candidate = video_files is None or clip_path in video_files
+                clip_cached = clip_candidate and _clip_ready(client, dev_id, start, end, clip_path)
+                thumbnail_cached = media_cache_only and (
+                    thumbnail_path in thumbnail_files
+                    if thumbnail_files is not None
+                    else _path_ready(thumbnail_path)
+                )
             if clip_cached:
                 stats["cached_videos"] += 1
                 camera_stats["cached_videos"] += 1
@@ -192,7 +202,8 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
             else:
                 # Timeline ranges describe what exists on the camera. They stay
                 # visible while paused/offline and do not pretend to be files.
-                item["locally_cached"] = clip_cached
+                if timeline_bounds is None:
+                    item["locally_cached"] = clip_cached
                 item["cached"] = False
                 item["playback_url"] = (
                     _timeline_socket_url(dev_id) if live_playback_available else ""
@@ -226,7 +237,8 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
                 "ai_detections": ai_detections,
             }
         )
-    _add_storage_stats(stats, client, video_files, thumbnail_files)
+    if timeline_bounds is None:
+        _add_storage_stats(stats, client, video_files, thumbnail_files)
     _add_sync_stats(stats, client)
     order = getattr(client, "camera_order", [])
     ranks = {dev_id: rank for rank, dev_id in enumerate(order)}
@@ -575,6 +587,17 @@ def _add_notification_markers(camera, lookup, start, end):
             known.add(stamp)
 
 
+_MARKER_FIRST_PAINT_WAIT = 0.75
+_MARKER_RECENT_TTL = 300
+_MARKER_HISTORY_SETTLE_SECONDS = 86400
+
+
+def _panel_day_bounds(day: date) -> tuple[int, int]:
+    zone = dt_util.DEFAULT_TIME_ZONE
+    return (int(datetime.combine(day, time.min, zone).timestamp()),
+            int(datetime.combine(day + timedelta(days=1), time.min, zone).timestamp()))
+
+
 class TuyaRecordingsPanelDataView(http.HomeAssistantView):
     """Serve cache-backed data for the Tuya Recordings panel."""
 
@@ -585,11 +608,20 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
         self.hass = hass
         self._catalog_refresh_tasks: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         self._notification_refresh_task: asyncio.Task[None] | None = None
+        self._notification_refresh_key: tuple[str, str, int, int] | None = None
         self._notification_markers: dict[tuple, tuple[float, tuple[int, ...]]] = {}
+        self._notification_disk: dict[tuple, tuple[float | None, tuple[int, ...]]] = {}
+        self._notification_store: Store | None = None
+        self._notification_load_lock = asyncio.Lock()
+        self._notification_loaded = False
+        self._notification_invalidations: dict[str, int] = {}
+        self._notification_offsets: dict[tuple, int] = {}
 
     async def get(self, request: web.Request) -> web.Response:
         client = self._client(request.query.get("entry_id"), request.query.get("camera"))
+        cache_only = request.query.get("cache_only") == "1"
         month = None
+        day_refresh_pending = False
         if month_text := request.query.get("month"):
             try:
                 month = date.fromisoformat(f"{month_text}-01")
@@ -597,29 +629,32 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
                 raise web.HTTPBadRequest(reason="Invalid recording month") from err
             if month > dt_util.now().date() or month.year < 1970:
                 raise web.HTTPBadRequest(reason="Invalid recording month")
-        if client.background_work_paused:
-            data = await self.hass.async_add_executor_job(self._build_data, client)
-            data["on_demand"] = not client.media_sync_enabled and not client.thumbnail_sync_enabled
-            data["selected_date"] = request.query.get("date", dt_util.now().date().isoformat())
-        elif not client.media_sync_enabled and not client.thumbnail_sync_enabled:
+        if not client.media_sync_enabled and not client.thumbnail_sync_enabled:
             try:
                 day = date.fromisoformat(request.query.get("date", dt_util.now().date().isoformat()))
-            except ValueError as exc:
+                bounds = _panel_day_bounds(day)
+            except (ValueError, OverflowError) as exc:
                 raise web.HTTPBadRequest(reason="Invalid recording date") from exc
             dev_id = request.query.get("camera", "")
             index = await self.hass.async_add_executor_job(client.cached_camera_index)
             if dev_id and not any(camera.get("devId") == dev_id for camera in index.get("cameras", [])):
                 raise web.HTTPNotFound(reason="Unknown camera")
-            refresh_pending = self._schedule_catalog_refresh(client, dev_id, day, index)
-            if month is not None and dev_id:
+            data = await self.hass.async_add_executor_job(build_panel_data, client, index, Path("/media"), bounds)
+            saved_ranges = any(camera["dev_id"] == dev_id and camera["recording_ranges"] for camera in data["cameras"])
+            if not cache_only and not saved_ranges:
+                day_refresh_pending = self._schedule_catalog_refresh(client, dev_id, day, index)
+            refresh_pending = day_refresh_pending
+            if month is not None and dev_id and not cache_only:
                 refresh_pending |= self._schedule_catalog_refresh(client, dev_id, month, index, month_query=True)
-            data = await self.hass.async_add_executor_job(build_panel_data, client, index)
             data["on_demand"] = True
+            data["continuous_timeline"] = True
             data["selected_date"] = day.isoformat()
             data["catalog_refresh_pending"] = refresh_pending
             data["catalog_refresh_failed"] = client.browse_refresh_failed(dev_id)
         else:
             data = await self.hass.async_add_executor_job(self._build_data, client)
+            if client.background_work_paused:
+                data["selected_date"] = request.query.get("date", dt_util.now().date().isoformat())
         entries = _account_clients(self.hass)
         entry_id = next(key for key, value in entries.items() if value["client"] is client)
         data["entry_id"] = entry_id
@@ -642,37 +677,146 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
         zone = dt_util.DEFAULT_TIME_ZONE
         data["selected_date"] = selected_day.isoformat()
         data["time_zone"] = str(zone)
-        data["day_start"] = int(datetime.combine(selected_day, time.min, zone).timestamp())
-        data["day_end"] = int(datetime.combine(selected_day + timedelta(days=1), time.min, zone).timestamp())
-        if data.get("on_demand") and not client.background_work_paused:
+        try:
+            data["day_start"], data["day_end"] = _panel_day_bounds(selected_day)
+        except OverflowError as err:
+            raise web.HTTPBadRequest(reason="Invalid recording date") from err
+        if data.get("on_demand"):
             camera = next((row for row in data["cameras"] if row["dev_id"] == request.query.get("camera")), None)
             lookup = getattr(getattr(client, "_backend", None), "person_notification_times", None)
-            if camera and any(row["start"] < data["day_end"] and row["end"] > data["day_start"]
-                              for row in camera["recording_ranges"]) and callable(lookup):
-                pending = self._notification_data(camera, lookup, data["day_start"], data["day_end"])
-                data["catalog_refresh_pending"] = data.get("catalog_refresh_pending", False) or pending
+            if camera and callable(lookup):
+                await self._load_notification_history()
+                allow_fetch = not cache_only and not client.background_work_paused and not client.cloud_activity_paused
+                catalog_pending = data.get("catalog_refresh_pending", False)
+                self._populate_notification_markers(
+                    data, entry_id, camera, lookup, day_refresh_pending=day_refresh_pending,
+                    allow_fetch=allow_fetch,
+                )
+                if allow_fetch and data.get("notification_refresh_pending"):
+                    await self._wait_for_first_markers(data, entry_id, camera)
+                    data["catalog_refresh_pending"] = catalog_pending or data["notification_refresh_pending"]
         return web.json_response(data)
 
-    def _notification_data(self, camera, lookup, start, end):
-        key = (lookup, camera["dev_id"], start, end)
+    async def _load_notification_history(self) -> None:
+        if self._notification_loaded:
+            return
+        async with self._notification_load_lock:
+            if self._notification_loaded:
+                return
+            store = Store(self.hass, 1, f"{DOMAIN}.person_history", private=True, atomic_writes=True)
+            rows = await store.async_load() or []
+            now = dt_util.utcnow().timestamp()
+            monotonic = asyncio.get_running_loop().time()
+            for row in rows if isinstance(rows, list) else ():
+                if not isinstance(row, list) or len(row) not in (6, 7):
+                    continue
+                account, camera, start, end, expires, stamps = row[:6]
+                if (not isinstance(account, str) or not isinstance(camera, str)
+                    or type(start) is not int or type(end) is not int or end <= start
+                    or (expires is not None and type(expires) not in (float, int))
+                    or not isinstance(stamps, list)):
+                    continue
+                key = (account, camera, start, end)
+                timestamps = tuple(sorted({stamp for stamp in stamps if type(stamp) is int and start <= stamp < end}))
+                self._notification_disk[key] = (expires, timestamps)
+                if len(row) == 7 and type(row[6]) is int and row[6] > 0 and row[6] % 500 == 0:
+                    self._notification_offsets[key] = row[6]
+                deadline = float("inf") if expires is None else monotonic + max(0, expires - now)
+                self._notification_markers[key] = (deadline, timestamps)
+            self._notification_store = store
+            self._notification_loaded = True
+
+    def _save_notification_history(self) -> list[list[Any]]:
+        return [[*key, expires, list(stamps), self._notification_offsets.get(key, 0)]
+                for key, (expires, stamps) in self._notification_disk.items()]
+
+    async def async_clear_notification_history(self, entry_id: str) -> None:
+        await self._load_notification_history()
+        self._notification_invalidations[entry_id] = self._notification_invalidations.get(entry_id, 0) + 1
+        for entries in (self._notification_markers, self._notification_disk, self._notification_offsets):
+            for key in tuple(entries):
+                if key[0] == entry_id:
+                    del entries[key]
+        if self._notification_store is not None:
+            await self._notification_store.async_save(self._save_notification_history())
+
+    async def _wait_for_first_markers(self, data, entry_id, camera):
+        start, end = data["day_start"], data["day_end"]
+        key = (entry_id, camera["dev_id"], start, end)
+        task = self._notification_refresh_task
+        if (task is None or self._notification_refresh_key != key or key in self._notification_markers
+                or not any(row["start"] < end and row["end"] > start for row in camera["recording_ranges"])):
+            return
+        # A slow cloud request remains owned by the cache, not this HTTP request.
+        await asyncio.wait({task}, timeout=_MARKER_FIRST_PAINT_WAIT)
+        if cached := self._notification_markers.get(key):
+            _add_notification_markers(camera, lambda *_: cached[1], start, end)
+            data["notification_refresh_pending"] = False
+
+    def _populate_notification_markers(self, data, entry_id, camera, lookup, *, day_refresh_pending, allow_fetch):
+        start, end = data["day_start"], data["day_end"]
+        # Fetch history alongside a cold day catalog, but only render timestamps
+        # that intersect recording ranges once those ranges are known.
+        if not day_refresh_pending and not any(
+            row["start"] < end and row["end"] > start for row in camera["recording_ranges"]
+        ):
+            return
+        pending = self._notification_data(entry_id, camera, lookup, start, end, allow_fetch=allow_fetch)
+        data["catalog_refresh_pending"] = data.get("catalog_refresh_pending", False) or pending
+        data["notification_refresh_pending"] = pending
+
+    def _notification_data(self, entry_id, camera, lookup, start, end, *, allow_fetch=True):
+        key = (entry_id, camera["dev_id"], start, end)
         loop = asyncio.get_running_loop()
         cached = self._notification_markers.get(key)
-        if cached and cached[0] > loop.time():
+        if cached:
             _add_notification_markers(camera, lambda *_: cached[1], start, end)
-            return False
+            if cached[0] > loop.time():
+                return False
         if self._notification_refresh_task and not self._notification_refresh_task.done():
-            return True
+            return allow_fetch or self._notification_refresh_key == key
+        if not allow_fetch:
+            return False
+
+        generation = self._notification_invalidations.get(entry_id, 0)
 
         async def refresh():
-            timestamps = ()
+            started = loop.time()
+            persist = True
+            settled = end <= dt_util.utcnow().timestamp() - _MARKER_HISTORY_SETTLE_SECONDS
+            offset = self._notification_offsets.get(key, 0)
+            next_offset = 0
             try:
-                timestamps = await self.hass.async_add_executor_job(lookup, key[1], start, end)
+                args = (key[1], start, end, offset) if offset else (key[1], start, end)
+                timestamps = await self.hass.async_add_executor_job(lookup, *args)
+                if offset and cached:
+                    timestamps = tuple(sorted(set(timestamps).union(cached[1])))
+            except PersonHistoryIncomplete as err:
+                next_offset = err.next_offset if settled else 0
+                settled = False
+                _LOGGER.debug("Person notification history is incomplete for %s", key[1])
+                timestamps = tuple(sorted(set(err.timestamps).union(cached[1] if cached else ())))
             except Exception:
+                persist = False
+                settled = False
                 _LOGGER.debug("Person notification history unavailable", exc_info=True)
-            if len(self._notification_markers) >= 64:
-                self._notification_markers.pop(next(iter(self._notification_markers)))
-            self._notification_markers[key] = (loop.time() + 300, timestamps)
+                timestamps = cached[1] if cached else ()
+            if generation != self._notification_invalidations.get(entry_id, 0):
+                return
+            deadline = float("inf") if settled else loop.time() + _MARKER_RECENT_TTL
+            self._notification_markers[key] = (deadline, timestamps)
+            if persist and self._notification_store is not None:
+                if next_offset:
+                    self._notification_offsets[key] = next_offset
+                else:
+                    self._notification_offsets.pop(key, None)
+                expires = None if settled else dt_util.utcnow().timestamp() + _MARKER_RECENT_TTL
+                self._notification_disk[key] = (expires, timestamps)
+                self._notification_store.async_delay_save(self._save_notification_history, 5)
+            _LOGGER.debug("Person history refresh completed in %.2fs; markers=%d settled=%s",
+                          loop.time() - started, len(timestamps), settled)
 
+        self._notification_refresh_key = key
         self._notification_refresh_task = self.hass.async_create_task(refresh())
         return True
 
@@ -1094,7 +1238,7 @@ class TuyaRecordingsTimelineView(http.HomeAssistantView):
         domain_data[_DATA_PLAYBACK_STOP] = stop_event
         domain_data[_DATA_PLAYBACK_WS] = ws
 
-        def put_chunk(chunk: bytes) -> None:
+        def put_chunk(chunk: bytes | dict[str, Any]) -> None:
             while not stop_event.is_set():
                 try:
                     chunks.put(chunk, timeout=0.25)
@@ -1145,7 +1289,10 @@ class TuyaRecordingsTimelineView(http.HomeAssistantView):
                         )
                         await ws.send_json({"type": "error", "message": str(item)})
                         return
-                    await ws.send_bytes(item)
+                    if isinstance(item, dict):
+                        await ws.send_json(item)
+                    else:
+                        await ws.send_bytes(item)
             finally:
                 # Producer completion must also wake the WebSocket receive
                 # loop, otherwise the handler retains the playback lock.
@@ -1169,39 +1316,46 @@ class TuyaRecordingsTimelineView(http.HomeAssistantView):
                 try:
                     payload = message.json()
                 except ValueError:
-                    await ws.send_json({"type": "error", "message": "Invalid command"})
+                    await ws.send_json({"type": "command-rejected", "message": "Invalid command"})
                     continue
                 if not isinstance(payload, dict):
-                    await ws.send_json({"type": "error", "message": "Expected a command object"})
+                    await ws.send_json({"type": "command-rejected", "message": "Expected a command object"})
                     continue
                 action = str(payload.get("action") or "")
                 if action in {"pause", "resume"}:
                     try:
                         commands.put((action, None))
                     except queue.Full:
-                        await ws.send_json({"type": "error", "message": "Camera command queue is full"})
+                        await ws.send_json({"type": "command-rejected", "action": action, "message": "Camera command queue is full"})
                     continue
                 if action != "seek":
-                    await ws.send_json({"type": "error", "message": "Invalid command"})
+                    await ws.send_json({"type": "command-rejected", "message": "Invalid command"})
                     continue
+                seek_id = payload.get("seek_id")
+                if type(seek_id) is not int or not 0 < seek_id <= 2**53 - 1:
+                    seek_id = None
                 try:
                     wanted = int(payload["position"])
-                except (KeyError, TypeError, ValueError):
-                    await ws.send_json({"type": "error", "message": "Invalid position"})
+                except (KeyError, OverflowError, TypeError, ValueError):
+                    await ws.send_json({"type": "command-rejected", "action": "seek", "seek_id": seek_id, "message": "Invalid position"})
                     continue
+                requested = wanted
                 current_index = await self.hass.async_add_executor_job(client.cached_camera_index)
                 resolved = _timeline_range_for_time(current_index, dev_id, wanted)
                 if resolved is None:
-                    await ws.send_json({"type": "error", "message": "No recording at that time"})
+                    await ws.send_json({"type": "command-rejected", "action": "seek", "seek_id": seek_id, "message": "No recording at that time"})
                     continue
                 start, end = resolved
                 wanted = max(start, min(end - 1, wanted))
                 try:
-                    commands.put(("seek", client.timeline_request(dev_id, start, end, wanted)))
+                    request_for_seek = client.timeline_request(dev_id, start, end, wanted)
+                    if seek_id is not None:
+                        request_for_seek = replace(request_for_seek, seek_id=seek_id)
+                    commands.put(("seek", request_for_seek))
                 except queue.Full:
-                    await ws.send_json({"type": "error", "message": "Camera command queue is full"})
+                    await ws.send_json({"type": "command-rejected", "action": "seek", "seek_id": seek_id, "message": "Camera command queue is full"})
                     continue
-                await ws.send_json({"type": "seeking", "position": wanted})
+                await ws.send_json({"type": "seeking", "position": wanted, "requested": requested, "seek_id": seek_id})
         finally:
             stop_event.set()
             commands.put(("stop", None))

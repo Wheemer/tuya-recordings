@@ -112,7 +112,7 @@ class RecordingBackend(Protocol):
         auth: dict[str, Any],
         request: NativePlaybackRequest,
         commands: queue.Queue[tuple[str, NativePlaybackRequest | None]],
-        chunk_callback: Callable[[bytes], None],
+        chunk_callback: Callable[[bytes | dict[str, Any]], None],
         **kwargs: Any,
     ) -> None:
         """Stream and control one APK-style timeline session."""
@@ -390,7 +390,7 @@ class ApkNativeRecordingBackend:
         auth: dict[str, Any],
         request: NativePlaybackRequest,
         commands: queue.Queue[tuple[str, NativePlaybackRequest | None]],
-        chunk_callback: Callable[[bytes], None],
+        chunk_callback: Callable[[bytes | dict[str, Any]], None],
         **kwargs: Any,
     ) -> None:
         """Run one persistent Smart Life timeline camera session."""

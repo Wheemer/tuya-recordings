@@ -473,6 +473,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         entries = _entries_for_call(hass, call.data.get(CONF_ENTRY_ID))
         for entry_data in entries:
             await hass.async_add_executor_job(entry_data["client"].clear_cache)
+            await _async_clear_person_history(hass, entry_data["entry"].entry_id)
             async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry_data["entry"].entry_id)
 
     async def clear_video_cache(call) -> None:
@@ -564,10 +565,23 @@ def _async_register_services(hass: HomeAssistant) -> None:
     }))
 
 
+async def _async_clear_person_history(hass: HomeAssistant, entry_id: str) -> None:
+    view = hass.data.setdefault(DOMAIN, {}).get("_panel_data_view")
+    if view is None:
+        view = TuyaRecordingsPanelDataView(hass)
+    await view.async_clear_notification_history(entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await _async_clear_person_history(hass, entry.entry_id)
+
+
 def _async_register_views(hass: HomeAssistant) -> None:
     if hass.data.setdefault(DOMAIN, {}).get("_playback_view_registered"):
         return
-    hass.http.register_view(TuyaRecordingsPanelDataView(hass))
+    view = TuyaRecordingsPanelDataView(hass)
+    hass.http.register_view(view)
+    hass.data[DOMAIN]["_panel_data_view"] = view
     hass.http.register_view(TuyaRecordingsDebugView(hass))
     hass.http.register_view(TuyaRecordingsPlaybackView(hass))
     hass.http.register_view(TuyaRecordingsTimelineView(hass))

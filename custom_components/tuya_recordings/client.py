@@ -60,6 +60,7 @@ from .lib import (
 )
 from .lib.catalog import (
     catalog_queries,
+    month_backfill_queries,
     next_catalog_retry_after,
 )
 from .lib.commands import (
@@ -570,6 +571,18 @@ class TuyaRecordingsClient:
             return now >= self._browse_devices_until
         if day is None:
             return False
+        if day < dt_util.now().date():
+            camera = next((row for row in (self._camera_index_cache or {}).get("cameras", [])
+                           if row.get("devId") == dev_id), {})
+            completed = (camera.get("catalogDays") or {}).get(day.isoformat())
+            if isinstance(completed, str):
+                try:
+                    refreshed = datetime.fromisoformat(completed)
+                    if (refreshed.tzinfo is not None and refreshed <= datetime.now(timezone.utc)
+                            and dt_util.as_local(refreshed).date() > day):
+                        return False
+                except ValueError:
+                    pass
         return (now >= self._browse_camera_failures.get(dev_id, 0)
                 and now >= self._browse_days.get((dev_id, day.isoformat()), 0))
 
@@ -979,9 +992,42 @@ class TuyaRecordingsClient:
                 if manual:
                     eligible = [camera for camera in cameras if time.monotonic() >= self._manual_catalog_after.get(camera["devId"], 0)]
                 queries = catalog_queries(eligible, today=today, now=now, days=days, limit=limit, manual=manual)
+                plan = [(dev_id, day, False) for dev_id, day in queries]
+                month_lookup = getattr(self._recordings_backend, "recording_days_for_month", None)
+                if not manual and callable(month_lookup) and limit > 0:
+                    cutoff = today - timedelta(days=self.lookback_days - 1) if self.lookback_days > 0 else date(1970, 1, 1)
+                    recent = catalog_queries(eligible, today=today, now=now, days=1, limit=limit)
+                    current = []
+                    for dev_id, day in recent:
+                        scan = (by_id[dev_id].get("catalogDays") or {}).get(day.isoformat())
+                        try:
+                            age = now - datetime.fromisoformat(scan)
+                        except (TypeError, ValueError):
+                            age = None
+                        if limit > 1 or age is None or age >= timedelta(minutes=10):
+                            current.append((dev_id, day, False))
+                    unseen = sum(not (by_id[dev_id].get("catalogDays") or {}).get(day.isoformat()) for dev_id, day, _ in current)
+                    reserved = min(len(current), max(unseen, limit - 1))
+                    historical = month_backfill_queries(eligible, today=today, now=now, cutoff=cutoff,
+                                                        zone=dt_util.DEFAULT_TIME_ZONE, limit=limit - reserved)
+                    plan = (current[:reserved] + historical + current[reserved:])[:limit]
+                    if not historical and len(plan) < limit:
+                        fallback = []
+                        for camera in eligible:
+                            retry = camera.get("catalogMonthRetryAfter")
+                            try:
+                                cooling = datetime.fromisoformat(retry) > now
+                            except (TypeError, ValueError):
+                                cooling = False
+                            if cooling:
+                                fallback.append(camera)
+                        for dev_id, day in catalog_queries(fallback, today=today, now=now, days=days, limit=limit):
+                            item = (dev_id, day, False)
+                            if item not in plan and len(plan) < limit:
+                                plan.append(item)
                 request_id = MANUAL_REFRESH_ID.get()
                 log = LOGGER.info if request_id != "-" else LOGGER.debug
-                queried = {dev_id for dev_id, _ in queries}
+                queried = {dev_id for dev_id, _, _ in plan}
                 for camera in cameras:
                     if camera["devId"] not in queried:
                         log(
@@ -994,7 +1040,7 @@ class TuyaRecordingsClient:
                             camera.get("catalogErrorAt", "none"), camera.get("catalogRetryAfter", "none"),
                         )
                 failed_cameras = set()
-                for dev_id, day in queries:
+                for dev_id, day, month_query in plan:
                     if active.is_set():
                         raise CameraWorkCancelled("Recording catalog pass cancelled")
                     if CAMERA_COMMANDS.wake_report_on_cooldown(dev_id):
@@ -1011,6 +1057,29 @@ class TuyaRecordingsClient:
                         )
                         continue
                     camera = by_id[dev_id]
+                    if month_query:
+                        try:
+                            available = month_lookup(dev_id, day, cancel_event=active)
+                            if active.is_set():
+                                raise CameraWorkCancelled("Recording catalog pass cancelled")
+                        except (CameraWorkBusy, CameraWorkCancelled, TuyaRecordingsAuthError):
+                            raise
+                        except Exception:
+                            if active.is_set():
+                                raise CameraWorkCancelled("Recording catalog pass interrupted") from None
+                            camera["catalogMonthRetryAfter"] = (now + timedelta(minutes=15)).isoformat()
+                            failed_cameras.add(dev_id)
+                            LOGGER.debug("Tuya recording month query failed for %s month=%s", dev_id, day, exc_info=True)
+                        else:
+                            key = day.strftime("%Y-%m")
+                            camera["recordingMonths"] = {**(camera.get("recordingMonths") or {}), key: [
+                                value.isoformat() for value in available if value.replace(day=1) == day and value <= today
+                            ]}
+                            camera["recordingMonthScans"] = {**(camera.get("recordingMonthScans") or {}),
+                                                             key: datetime.now(timezone.utc).isoformat()}
+                            camera.pop("catalogMonthRetryAfter", None)
+                        self._store_cache(index, CACHE_TTL)
+                        continue
                     log(
                         "Tuya Recordings catalog query started request_id=%s dev=%s day=%s "
                         "wake_scope_enabled=%s offer_resend_enabled=%s",
@@ -1030,8 +1099,7 @@ class TuyaRecordingsClient:
                         saved_days = camera.get("catalogDays")
                         scanned = dict(saved_days) if isinstance(saved_days, dict) else {}
                         scanned[day.isoformat()] = now.isoformat()
-                        cutoff = (today - timedelta(days=days - 1)).isoformat()
-                        camera["catalogDays"] = {key: value for key, value in scanned.items() if isinstance(key, str) and cutoff <= key <= today.isoformat()}
+                        camera["catalogDays"] = scanned
                         camera.pop("catalogErrorAt", None)
                         camera.pop("catalogErrorCount", None)
                         camera.pop("catalogRetryAfter", None)
@@ -1376,7 +1444,7 @@ class TuyaRecordingsClient:
         dev_id: str,
         request: NativePlaybackRequest,
         commands: queue.Queue[tuple[str, NativePlaybackRequest | None]],
-        chunk_callback: Callable[[bytes], None],
+        chunk_callback: Callable[[bytes | dict[str, Any]], None],
         *,
         cancel_event: threading.Event | None = None,
     ) -> None:
@@ -1543,6 +1611,7 @@ class TuyaRecordingsClient:
             newest_sync_end = int(time.time()) - MEDIA_SYNC_MIN_CLIP_AGE
             attempts: dict[str, int] = {}
             failed_cameras: set[str] = set()
+            busy_cameras: set[str] = set()
             for position, (dev_id, clip) in enumerate(clips, start=1):
                 check_cancelled()
                 if deadline.is_set():
@@ -1566,6 +1635,9 @@ class TuyaRecordingsClient:
                     self.ensure_thumbnail(dev_id, start, end)
                     failures_changed |= self._media_failures.pop(key, None) is not None
                     result["skipped"] += 1
+                    continue
+                if dev_id in busy_cameras:
+                    result["deferred"] += 1
                     continue
                 if dev_id in unavailable_cameras or CAMERA_COMMANDS.wake_report_on_cooldown(dev_id):
                     result["deferred"] += 1
@@ -1593,11 +1665,13 @@ class TuyaRecordingsClient:
                         self.download_clip(dev_id, start, end, output_path, verify_clip=False, log_traceback=False)
                     check_cancelled()
                 except CameraWorkBusy:
+                    check_cancelled()
+                    result["deferred"] += 1
                     if CAMERA_COMMANDS.wake_report_on_cooldown(dev_id):
-                        result["deferred"] += 1
                         defer_camera(dev_id, "not_responding")
-                        continue
-                    raise
+                    else:
+                        busy_cameras.add(dev_id)
+                    continue
                 except (CameraWorkCancelled, TuyaRecordingsAuthError):
                     raise
                 except Exception as exc:
@@ -1647,19 +1721,6 @@ class TuyaRecordingsClient:
                                     failed_cameras=result["failed_cameras"],
                                     stalled_cameras=result["stalled_cameras"], last_result=result)
         return result
-
-    @staticmethod
-    def _round_robin_clips(clips_by_camera: dict[str, list[dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
-        work: list[tuple[str, dict[str, Any]]] = []
-        remaining = {dev_id: list(clips) for dev_id, clips in clips_by_camera.items()}
-        while remaining:
-            for dev_id in list(remaining):
-                clips = remaining[dev_id]
-                if not clips:
-                    remaining.pop(dev_id, None)
-                    continue
-                work.append((dev_id, clips.pop(0)))
-        return work
 
     def cleanup_cached_media(self, desired_clips: set[CachedClipKey], cutoff: int | None) -> dict[str, int]:
         return self.maintain_local_media()
@@ -1899,11 +1960,13 @@ class TuyaRecordingsClient:
             self._store_cache_locked(index, ttl)
 
     def _store_cache_locked(self, index: dict[str, Any], ttl: timedelta) -> None:
-        previous_months = {camera.get("devId"): camera.get("recordingMonths")
-                           for camera in (self._camera_index_cache or {}).get("cameras", [])}
+        previous_cameras = {camera.get("devId"): camera
+                            for camera in (self._camera_index_cache or {}).get("cameras", [])}
         for camera in index.get("cameras", []):
-            if "recordingMonths" not in camera and isinstance(months := previous_months.get(camera.get("devId")), dict):
-                camera["recordingMonths"] = months
+            previous = previous_cameras.get(camera.get("devId"), {})
+            for key in ("recordingMonths", "recordingMonthScans", "catalogDays"):
+                if key not in camera and isinstance(previous.get(key), dict):
+                    camera[key] = previous[key]
         self._camera_index_cache = index
         self._camera_index_cache_until = datetime.now(timezone.utc) + ttl
         if self._cache_path is None:
