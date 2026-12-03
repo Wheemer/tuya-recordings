@@ -173,12 +173,12 @@ def test_browser_default_manual_refresh_reopen_and_missing_camera(width, sync):
             page.evaluate("async () => { await panel.loadData({quiet:true}); }")
             assert camera.input_value() == "ptz"
             page.evaluate("async () => { await openPanel(); }")
-            assert camera.input_value() == "other"
+            assert camera.input_value() == "ptz"
             page.locator("tuya-recordings-panel #camera-order").click()
             page.keyboard.press("Escape")
             assert not dialog.count()
-            page.evaluate("async () => { payload.cameras = payload.cameras.filter(c => c.dev_id !== 'other'); payload.camera_order = ['ptz','doorbell']; await openPanel(); }")
-            assert camera.input_value() == "ptz"
+            page.evaluate("async () => { payload.cameras = payload.cameras.filter(c => c.dev_id !== 'ptz'); payload.camera_order = ['other','doorbell']; await openPanel(); }")
+            assert camera.input_value() == "other"
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         finally:
             browser.close()

@@ -889,6 +889,8 @@ def test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart(
                 assert not error and clips
                 assert camera["catalogDays"].get(day.isoformat())
                 client.lookback_days = 7
+                camera["recordingMonths"] = {"2026-09": ["2026-09-12", "2026-09-13", "2026-09-14"]}
+                camera["recordingMonthScans"] = {"2026-09": "2026-09-15T00:00:00+00:00"}
                 for iteration in range(3):
                     if iteration:
                         day = date(2026, 9, 15)
