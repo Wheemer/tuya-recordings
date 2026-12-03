@@ -35,6 +35,10 @@ class NativeRelayRuntimeError(RuntimeError):
     """The bounded APK-native playback transaction failed."""
 
 
+class _PlaybackPositionMissing(NativeRelayRuntimeError):
+    """A successful SD catalog query did not contain the requested time."""
+
+
 _PLAYBACK_IDLE_SECONDS = 8.0
 _MAX_CONSECUTIVE_EMPTY_MEDIA_FRAMES = 128
 _POOL_CLOSE_TIMEOUT_SECONDS = 2.0
@@ -1257,6 +1261,7 @@ class NativeRelayRuntimeSession:
                         receive_task.cancel()
                         await asyncio.gather(receive_task, return_exceptions=True)
                         receive_task = None
+                    previous = current
                     current = replace(
                         next_request,
                         play_mode_supported=self.config.playback_mode_supported,
@@ -1271,7 +1276,14 @@ class NativeRelayRuntimeSession:
                         # The SDK cannot query a day during active playback.
                         await self._wait_cancelable(playback.stop(), timeout=self.signaling_timeout)
                         catalogs.pop(current.catalog_day, None)
-                    current = await self._prepare_playback_request(playback, current, catalogs)
+                    recovered_seek = None
+                    try:
+                        current = await self._prepare_playback_request(playback, current, catalogs)
+                    except _PlaybackPositionMissing:
+                        if not needs_catalog or current.seek_id is None:
+                            raise
+                        recovered_seek = current.seek_id
+                        current = previous
                     playback_secrets, recording_uuid = await asyncio.to_thread(self._playback_secrets, current)
                     generation += 1
                     audio_codec_info = None
@@ -1296,6 +1308,7 @@ class NativeRelayRuntimeSession:
                             "transport": "tuya-imm-simple",
                             "generation": generation,
                             "position": current.position,
+                            "recovered_seek": recovered_seek,
                         }
                     )
                     paused = False
@@ -1391,7 +1404,7 @@ class NativeRelayRuntimeSession:
             if item.start_time <= request.position < item.end_time
         ]
         if not matches:
-            raise NativeRelayRuntimeError(
+            raise _PlaybackPositionMissing(
                 "Camera's fresh SD catalog does not contain the selected playback position "
                 f"(day={day}, position={request.position}, fragments={len(catalogs[day].items)})"
             )

@@ -1,4 +1,6 @@
-const PANEL_BUILD = "20261201-seek-recovery";
+const PANEL_BUILD = "20261202-wide-timeline";
+const ASSET_REVISION = new URL(import.meta.url).pathname.match(/\/panel-([a-f0-9]{16})\.js$/)?.[1];
+const NAVIGATION_KEY = "tuya-recordings.navigation.v1";
 
 class TuyaRecordingsPanel extends HTMLElement {
   constructor() {
@@ -29,6 +31,50 @@ class TuyaRecordingsPanel extends HTMLElement {
     this.cameraOrderError = "";
     this.timeline = null;
     this.pendingTimelineRender = false;
+    this.timelineDays = new Map();
+    this.dismissCalendarOnOutsideClick = (event) => {
+      if (!this.calendarOpen) return;
+      const path = event.composedPath();
+      const boundary = path.indexOf(this.shadowRoot);
+      if (boundary >= 0 && path.slice(0, boundary).some(node =>
+        node instanceof Element && node.matches("#date, .calendar-popover"))) return;
+      this.calendarOpen = false;
+      this.render();
+    };
+    this.saveNavigation = () => {
+      if (!this.data || !this.selectedCamera || !this.selectedDate) return;
+      const time = this.timeline?.getTime?.();
+      const clip = this.selectedClip;
+      const state = clip?.dev_id === this.selectedCamera && clip.date === this.selectedDate
+        ? this.disposePlayer?.snapshot?.() : null;
+      try {
+        sessionStorage.setItem(NAVIGATION_KEY, JSON.stringify({
+          account: this.selectedAccount, camera: this.selectedCamera, date: this.selectedDate,
+          time: Number.isFinite(time) ? Math.floor(time) : null,
+          zoom: this.timelineZoom || 1,
+          playback: state && { ...state, start: clip.start, end: clip.end },
+        }));
+      } catch {
+        // Storage can be disabled without affecting playback.
+      }
+    };
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(NAVIGATION_KEY) || "null");
+      if (saved && typeof saved.camera === "string" && /^\d{4}-\d{2}-\d{2}$/.test(saved.date)) {
+        this.selectedAccount = typeof saved.account === "string" ? saved.account : "";
+        this.selectedCamera = saved.camera;
+        this.selectedDate = saved.date;
+        this.timelineZoom = [1, 2, 4, 8, 16, 32, 64].includes(saved.zoom) ? saved.zoom : 1;
+        this.restoredNavigation = true;
+        this.savedPlayback = saved.playback && { ...saved.playback, camera: saved.camera,
+          date: saved.date, account: this.selectedAccount };
+        if (Number.isFinite(saved.time)) {
+          this.timelineAnchor = {camera: saved.camera, date: saved.date, time: saved.time};
+        }
+      }
+    } catch {
+      // A missing or unreadable session must not block the panel.
+    }
     this.handleRouteChange = async () => {
       this.syncRouteFromHash();
       if (this.selectedClip) {
@@ -58,14 +104,19 @@ class TuyaRecordingsPanel extends HTMLElement {
   connectedCallback() {
     window.addEventListener("hashchange", this.handleRouteChange);
     window.addEventListener("popstate", this.handleRouteChange);
+    window.addEventListener("pagehide", this.saveNavigation);
+    document.addEventListener("click", this.dismissCalendarOnOutsideClick);
     this.syncRouteFromHash();
     this.startIdleRefresh();
     this.render();
   }
 
   disconnectedCallback() {
+    this.saveNavigation();
     window.removeEventListener("hashchange", this.handleRouteChange);
     window.removeEventListener("popstate", this.handleRouteChange);
+    window.removeEventListener("pagehide", this.saveNavigation);
+    document.removeEventListener("click", this.dismissCalendarOnOutsideClick);
     this.stopIdleRefresh();
     this.stopCatalogRefresh();
     this.stopPlayback();
@@ -92,11 +143,33 @@ class TuyaRecordingsPanel extends HTMLElement {
 
   scheduleCatalogRefresh() {
     this.stopCatalogRefresh();
-    if (!this.data?.catalog_refresh_pending || this.selectedClip || !this.isConnected) return;
+    if (!this.data?.catalog_refresh_pending || !this.isConnected) return;
+    if (this.selectedClip && !this.data.notification_refresh_pending) return;
     this.catalogRefreshTimer = window.setTimeout(async () => {
       this.catalogRefreshTimer = null;
-      await this.loadData({ quiet: true });
+      if (this.selectedClip) await this.refreshActiveMarkers();
+      else await this.loadData({ quiet: true });
     }, 1000);
+  }
+
+  async refreshActiveMarkers() {
+    const account = this.selectedAccount, camera = this.selectedCamera, date = this.selectedDate;
+    const revision = this.dataLoadRevision;
+    const currentData = this.data;
+    const params = new URLSearchParams({entry_id: account, camera, date});
+    try {
+      const data = await this._hass.callApi("GET", `tuya_recordings/panel?${params}`);
+      if (!this.isConnected || !this.selectedClip || revision !== this.dataLoadRevision || currentData !== this.data
+        || account !== this.selectedAccount || camera !== this.selectedCamera || date !== this.selectedDate) return;
+      const updated = data.cameras?.find(item => item.dev_id === camera);
+      if (Array.isArray(updated?.ai_detections) && this.camera) this.camera.ai_detections = updated.ai_detections;
+      this.data.notification_refresh_pending = data.notification_refresh_pending;
+      this.data.catalog_refresh_pending = data.catalog_refresh_pending;
+      this.render();
+      this.scheduleCatalogRefresh();
+    } catch {
+      this.debugPlayback("marker-refresh-error", this.selectedClip);
+    }
   }
 
   async refreshIdleData() {
@@ -105,10 +178,11 @@ class TuyaRecordingsPanel extends HTMLElement {
       document.visibilityState === "hidden" ||
       this.loading ||
       this.selectedClip ||
+      this.timeline?.isDragging?.() ||
       !this.data ||
-      this.data.on_demand
+      this.data.catalog_refresh_pending
     ) return;
-    await this.loadData({ quiet: true });
+    await this.loadData({ quiet: true, cacheOnly: Boolean(this.data.on_demand) });
   }
 
   stopPlayback() {
@@ -124,7 +198,21 @@ class TuyaRecordingsPanel extends HTMLElement {
     }
   }
 
-  async loadData({ quiet = false } = {}) {
+  async requestPanelData(params) {
+    let timer;
+    try {
+      return await Promise.race([
+        this._hass.callApi("GET", `tuya_recordings/panel?${params}`),
+        new Promise((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error("The recordings request timed out.")), 8000);
+        }),
+      ]);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  async loadData({ quiet = false, cacheOnly = false } = {}) {
     if (!this._hass) return;
     if (quiet && this.selectedClip) return;
     if (this.loading) {
@@ -142,14 +230,29 @@ class TuyaRecordingsPanel extends HTMLElement {
     if (!quiet) this.render();
     try {
       const params = new URLSearchParams();
+      const initialLoad = !this.data;
+      if (initialLoad || cacheOnly) params.set("cache_only", "1");
       if (this.selectedAccount) params.set("entry_id", this.selectedAccount);
       if (this.selectedCamera) params.set("camera", this.selectedCamera);
       if (this.selectedDate) params.set("date", this.selectedDate);
       if (this.calendarOpen && this.calendarMonth) params.set("month", this.calendarMonth);
-      let data = this.preparePanelData(
-        await this._hass.callApi("GET", `tuya_recordings/panel?${params}`),
-      );
+      let response;
+      try {
+        response = await this.requestPanelData(params);
+      } catch (error) {
+        if (!this.restoredNavigation || (error?.status ?? error?.status_code) !== 404
+          || revision !== this.dataLoadRevision) throw error;
+        this.selectedAccount = this.selectedCamera = this.selectedDate = "";
+        this.timelineAnchor = null;
+        for (const key of ["entry_id", "camera", "date"]) params.delete(key);
+        response = await this.requestPanelData(params);
+      } finally {
+        this.restoredNavigation = false;
+      }
+      let data = this.preparePanelData(response);
       if (revision !== this.dataLoadRevision || playbackRevision !== this.playbackRevision) return;
+      if (quiet && params.has("date") && params.get("date") !== this.selectedDate) return;
+      this.rememberTimelineDay(data);
       this.data = data;
       this.selectedAccount = data.entry_id || this.selectedAccount;
       if (this.selectedAccount) params.set("entry_id", this.selectedAccount);
@@ -163,13 +266,16 @@ class TuyaRecordingsPanel extends HTMLElement {
       }
       if (data.on_demand) {
         this.selectedDate = data.selected_date;
-        if (!params.has("camera") && this.selectedCamera) {
-          params.set("camera", this.selectedCamera);
+        if (initialLoad) {
+          params.delete("cache_only");
+          if (this.selectedCamera) params.set("camera", this.selectedCamera);
           params.set("date", this.selectedDate);
+          this.render();
           data = this.preparePanelData(
-            await this._hass.callApi("GET", `tuya_recordings/panel?${params}`),
+            await this.requestPanelData(params),
           );
           if (revision !== this.dataLoadRevision || playbackRevision !== this.playbackRevision) return;
+          this.rememberTimelineDay(data);
           this.data = data;
         }
       }
@@ -181,6 +287,21 @@ class TuyaRecordingsPanel extends HTMLElement {
       await this.signVisibleClips();
       if (this.selectedClip) {
         await this.signClip(this.selectedClip);
+      }
+      if (initialLoad && revision === this.dataLoadRevision && playbackRevision === this.playbackRevision) {
+        const saved = this.savedPlayback;
+        this.savedPlayback = null;
+        if (!this.selectedClip && saved && saved.camera === this.selectedCamera
+          && saved.date === this.selectedDate && saved.account === this.selectedAccount
+          && Number.isFinite(saved.time) && typeof saved.playing === "boolean") {
+          const range = this.timelineMode
+            ? this.recordingRanges.find(item => item.start <= saved.time && saved.time < item.end)
+            : this.findClip(saved.camera, saved.start, saved.end);
+          if (range?.playback_url && saved.time >= range.start && saved.time < range.end) {
+            this.timelineAnchor = {camera: saved.camera, date: saved.date, time: saved.time};
+            await this.openClip({ ...range, date: saved.date, play_time: saved.time }, saved.playing);
+          }
+        }
       }
     } catch (err) {
       if (revision === this.dataLoadRevision && playbackRevision === this.playbackRevision) {
@@ -211,7 +332,10 @@ class TuyaRecordingsPanel extends HTMLElement {
   get recordingRanges() {
     const camera = this.camera;
     if (!camera) return [];
-    return (camera.recording_ranges || []).filter((item) => item.date === this.selectedDate);
+    const {start, end} = this.timelineDayBounds();
+    const saved = this.timelineDay(this.selectedDate);
+    const ranges = saved?.recording_ranges || camera.recording_ranges || [];
+    return ranges.filter(item => item.start < end && item.end > start);
   }
 
   get timelineMode() {
@@ -272,38 +396,41 @@ class TuyaRecordingsPanel extends HTMLElement {
         .timeline-poster .play-mark { position: absolute; inset: 0; display: grid; place-items: center; }
         .timeline-poster .play-mark ha-icon { --mdc-icon-size: 62px; color: var(--recordings-accent); filter: drop-shadow(0 2px 4px #0008); }
         .timeline-empty-player { cursor: default; grid-template-rows: auto auto; align-content: center; gap: 10px; color: #aaa; font-size: 13px; }
-        .timeline-shell { margin: 0; width: 100%; padding-block-start: 8px; background: var(--card-background-color); overflow: hidden; }
+        .timeline-shell { --marker-radius: 2px; --person-marker-color: #c92338; margin: 0; width: 100%; padding-block-start: 8px; background: var(--card-background-color); overflow: hidden; }
         .timeline-heading { display: grid; justify-items: center; gap: 2px; padding: 0 12px 6px; }
         .timeline-heading strong { font-size: 13px; font-weight: 500; color: var(--secondary-text-color); }
         .timeline-heading span { font-size: 18px; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--primary-text-color); }
-        .time-ruler-wrap { position: relative; height: 80px; border-block: 1px solid var(--divider-color); background: var(--secondary-background-color, #f3f4f6); overflow: hidden; }
+        .time-ruler-wrap { position: relative; height: 68px; border-block: 1px solid var(--divider-color); background: var(--secondary-background-color, #f3f4f6); overflow: hidden; }
         .time-ruler { width: 100%; height: 100%; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; touch-action: none; cursor: grab; user-select: none; }
         .time-ruler:active, .time-ruler[data-dragging="true"] { cursor: grabbing; user-select: none; }
         .time-ruler::-webkit-scrollbar { display: none; }
-        .time-ruler-content { position: relative; width: 2880px; height: 100%; margin-inline: calc(50% - 1px); background-image: repeating-linear-gradient(to right, transparent 0, transparent 19px, color-mix(in srgb, var(--secondary-text-color) 28%, transparent) 19px, color-mix(in srgb, var(--secondary-text-color) 28%, transparent) 20px); background-size: 120px 12px; background-position: 0 32px; background-repeat: repeat-x; }
-        .timeline-hour { position: absolute; top: 9px; translate: -50% 0; font-size: 11px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; white-space: nowrap; }
-        .timeline-hour::after { content: ""; position: absolute; left: 50%; top: 19px; width: 1px; height: 18px; background: color-mix(in srgb, var(--secondary-text-color) 60%, transparent); }
-        .recording-lane { position: absolute; inset: 65px 0 auto; height: 5px; background: color-mix(in srgb, var(--divider-color) 55%, transparent); }
-        .recording-segment { pointer-events: none; position: absolute; height: 5px; min-width: 2px; border: 0; border-radius: 2px; padding: 0; background: var(--secondary-text-color, #656d78); }
+        .time-ruler-content { position: relative; width: 2880px; height: 100%; margin-inline: calc(50% - 1px); background-image: repeating-linear-gradient(to right, transparent 0, transparent 19px, color-mix(in srgb, var(--secondary-text-color) 28%, transparent) 19px, color-mix(in srgb, var(--secondary-text-color) 28%, transparent) 20px); background-size: 120px 8px; background-position: 0 24px; background-repeat: repeat-x; }
+        .timeline-hour { position: absolute; top: 5px; translate: -50% 0; font-size: 11px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .timeline-hour::after { content: ""; position: absolute; left: 50%; top: 15px; width: 1px; height: 12px; background: color-mix(in srgb, var(--secondary-text-color) 60%, transparent); }
+        .recording-lane { position: absolute; inset: 53px 0 auto; height: 10px; background: color-mix(in srgb, var(--divider-color) 55%, transparent); }
+        .recording-segment { pointer-events: none; position: absolute; height: 100%; border: 0; padding: 0; background: transparent; }
+        .recording-segment::before { content: ""; position: absolute; inset-block: 0; left: 50%; translate: -50% 0; width: max(6px, 100%); border-radius: var(--marker-radius); background: var(--secondary-text-color, #656d78); }
         .recording-segment:hover, .recording-segment:focus-visible { filter: brightness(1.08); outline: 2px solid var(--primary-text-color); outline-offset: 1px; }
-        .detection-lane { position: absolute; inset: 46px 0 auto; height: 18px; }
-        .person-detection-marker { pointer-events: none; position: absolute; top: 4px; min-width: 9px; height: 9px; translate: -50% 0; border-radius: 9px; background: #c92338; }
-        .person-detection-marker[data-count] { top: 0; z-index: 4; display: grid; place-items: center; min-width: 20px; height: 17px; padding-inline: 3px; color: white; font-size: 11px; font-variant-numeric: tabular-nums; }
+        .detection-lane { position: absolute; inset: 34px 0 auto; height: 18px; }
+        .person-detection-marker { pointer-events: none; position: absolute; top: 3px; width: 5px; height: 12px; translate: -50% 0; border-radius: var(--marker-radius); background: var(--person-marker-color); }
         .person-navigation { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 5px; margin-block: 6px; }
         .timeline-control-group { display: grid; justify-items: center; gap: 4px; }
         .timeline-control-group + .timeline-control-group { border-inline-start: 1px solid var(--divider-color); padding-inline-start: 12px; margin-inline-start: 7px; }
         .timeline-heading .timeline-control-label { font-size: 12px; color: var(--secondary-text-color); }
         .timeline-control-buttons { display: flex; gap: 5px; }
-        .timeline-shell .timeline-heading { display: flex; flex-direction: row; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 0 0 6px; }
+        .timeline-shell .timeline-heading { display: flex; flex-direction: row; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 8px; padding: 3px 0 0; }
         .timeline-heading .person-navigation { margin: 0; gap: 8px; }
         .timeline-heading #timeline-clock { font-size: 16px; white-space: nowrap; }
-        .person-navigation button { width: 36px; height: 36px; display: grid; place-items: center; color: var(--primary-text-color); background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 6px; cursor: pointer; }
+        .person-navigation button { width: 36px; height: 36px; display: grid; place-items: center; color: var(--primary-text-color); background: var(--card-background-color); border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+        .person-navigation button:enabled:hover, .person-navigation button:enabled:active { background: color-mix(in srgb, currentColor 10%, transparent); }
+        .person-navigation button:focus-visible { outline: 2px solid var(--primary-color, currentColor); outline-offset: -2px; }
         .person-navigation button:disabled { opacity: .4; cursor: default; }
-        .timeline-legend b { width: 8px; height: 8px; border-radius: 50%; background: #ef3e3e; }
+        .timeline-legend b { width: 5px; height: 12px; border-radius: var(--marker-radius); background: var(--person-marker-color); }
         .timeline-playhead { pointer-events: none; position: absolute; z-index: 3; left: 50%; top: 0; bottom: 0; width: 2px; translate: -1px 0; background: #ff592a; box-shadow: 0 0 0 1px color-mix(in srgb, var(--card-background-color) 70%, transparent); }
         .timeline-playhead::before { content: ""; position: absolute; top: 0; left: 50%; translate: -50% 0; width: 0; height: 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-top: 9px solid #ff592a; }
-        .timeline-legend { display: flex; justify-content: center; align-items: center; gap: 8px; min-height: 27px; padding: 5px 14px 0; font-size: 12px; color: var(--secondary-text-color); }
-        .timeline-legend i { width: 13px; height: 5px; border-radius: 2px; background: var(--secondary-text-color, #656d78); }
+        .timeline-legend { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px 8px; font-size: 12px; color: var(--secondary-text-color); }
+        .timeline-heading .timeline-legend span { font-size: inherit; color: inherit; }
+        .timeline-legend i { width: 13px; height: 5px; border-radius: var(--marker-radius); background: var(--secondary-text-color, #656d78); }
         :host {
           --recordings-accent: #e85b24;
           display: block;
@@ -372,6 +499,7 @@ class TuyaRecordingsPanel extends HTMLElement {
           color: var(--primary-text-color);
         }
         .date-button ha-icon { --mdc-icon-size: 20px; color: var(--secondary-text-color); }
+        .date-button[aria-expanded="true"] ha-icon { transform: rotate(180deg); }
         .calendar-popover {
           position: absolute;
           z-index: 20;
@@ -601,7 +729,7 @@ class TuyaRecordingsPanel extends HTMLElement {
         }
         .error { color: var(--error-color); }
         @media (min-width: 901px) {
-          .timeline-view { grid-template-columns: minmax(0, clamp(400px, calc((100vh - 370px) * 16 / 9), 760px)); }
+          .timeline-player { max-height: clamp(225px, calc(100vh - 370px), 427.5px); }
         }
         @media (max-width: 900px) {
           .page {
@@ -631,8 +759,7 @@ class TuyaRecordingsPanel extends HTMLElement {
           .timeline-shell { padding-block-start: 14px; }
           .timeline-heading { gap: 3px; padding: 0 16px 10px; }
           .timeline-heading span { font-size: 16px; }
-          .person-navigation button { width: 44px; height: 44px; }
-          .timeline-legend { min-height: 35px; padding-top: 8px; }
+          .person-navigation button { width: 44px; height: 44px; border-color: var(--divider-color); }
           .stats-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
           }
@@ -675,8 +802,8 @@ class TuyaRecordingsPanel extends HTMLElement {
           </label>
           ${this.data?.on_demand ? `<div class="field date-field">
             <span>Date</span>
-            <button id="date" class="date-button" type="button" aria-haspopup="dialog" aria-expanded="${this.calendarOpen ? "true" : "false"}" ${this.loading ? "disabled" : ""}>
-              <span>${this.escape(this.formatDisplayDate(this.selectedDate))}</span><ha-icon icon="mdi:calendar-month-outline"></ha-icon>
+            <button id="date" class="date-button" type="button" aria-haspopup="dialog" aria-expanded="${this.calendarOpen ? "true" : "false"}">
+              <span>${this.escape(this.formatDisplayDate(this.selectedDate))}</span><ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon>
             </button>
             ${this.renderCalendar(camera)}
           </div>` : `<label>
@@ -786,28 +913,87 @@ class TuyaRecordingsPanel extends HTMLElement {
     `;
   }
 
-  timelineDayBounds() {
-    const local = new Date(`${this.selectedDate}T00:00:00`);
+  timelineDay(date) {
+    return this.timelineDays.get(JSON.stringify([this.selectedAccount, this.selectedCamera, date]));
+  }
+
+  rememberTimelineDay(data) {
+    if (!data.on_demand || !data.selected_date || !data.time_zone) return;
+    const account = data.entry_id || this.selectedAccount;
+    for (const camera of data.cameras || []) {
+      const key = JSON.stringify([account, camera.dev_id, data.selected_date]);
+      this.timelineDays.delete(key);
+      this.timelineDays.set(key, camera);
+    }
+    while (this.timelineDays.size > 24) this.timelineDays.delete(this.timelineDays.keys().next().value);
+  }
+
+  dateAtEpoch(epoch) {
+    const zone = this.data?.time_zone;
+    if (!zone) return this.localDateString(new Date(epoch * 1000));
+    if (this.timelineFormatterZone !== zone) {
+      this.timelineDateFormatter = new Intl.DateTimeFormat("en-CA", {timeZone: zone,
+        year: "numeric", month: "2-digit", day: "2-digit"});
+      this.timelineOffsetFormatter = new Intl.DateTimeFormat("en", {timeZone: zone, timeZoneName: "longOffset"});
+      this.timelineFormatterZone = zone;
+      this.timelineBoundsCache = new Map();
+    }
+    return this.timelineDateFormatter.format(new Date(epoch * 1000));
+  }
+
+  adjacentDate(date, delta) {
+    const utc = new Date(`${date}T00:00:00Z`);
+    utc.setUTCDate(utc.getUTCDate() + delta);
+    return utc.toISOString().slice(0, 10);
+  }
+
+  timelineDayBounds(date = this.selectedDate) {
+    const local = new Date(`${date}T00:00:00`);
     const next = new Date(local);
     next.setDate(next.getDate() + 1);
-    const fromServer = this.data?.selected_date === this.selectedDate
+    const fromServer = this.data?.selected_date === date
       && Number.isFinite(this.data?.day_start) && this.data.day_end > this.data.day_start;
-    const start = fromServer ? this.data.day_start : local.getTime() / 1000;
-    const end = fromServer ? this.data.day_end : next.getTime() / 1000;
-    return { start, end, duration: end - start };
+    const zone = this.data?.time_zone;
+    if (!fromServer && zone && Number.isFinite(+local)) {
+      this.dateAtEpoch(+local / 1000);
+      const cached = this.timelineBoundsCache.get(date);
+      if (cached) return cached;
+    }
+    const midnight = (key) => {
+      const expected = Date.parse(`${key}T00:00:00Z`);
+      let result = expected;
+      for (let i = 0; i < 3; i++) {
+        const offset = this.timelineOffsetFormatter.formatToParts(result).find(part => part.type === "timeZoneName")?.value;
+        const match = offset?.match(/^GMT([+-])(\d\d):(\d\d)(?::(\d\d))?$/);
+        result = expected - (match ? (match[1] === "-" ? -1 : 1) *
+          (+match[2] * 3600 + +match[3] * 60 + +(match[4] || 0)) * 1000 : 0);
+      }
+      return result / 1000;
+    };
+    const start = fromServer ? this.data.day_start : zone && Number.isFinite(+local) ? midnight(date) : local.getTime() / 1000;
+    const end = fromServer ? this.data.day_end : zone && Number.isFinite(+local) ? midnight(this.adjacentDate(date, 1)) : next.getTime() / 1000;
+    const bounds = { start, end, duration: end - start };
+    if (!fromServer && zone && Number.isFinite(start)) {
+      if (this.timelineBoundsCache.size >= 32) this.timelineBoundsCache.clear();
+      this.timelineBoundsCache.set(date, bounds);
+    }
+    return bounds;
   }
 
   renderTimelineBody(ranges) {
     const selected = this.selectedClip
       && this.selectedClip.dev_id === this.selectedCamera
-      && this.selectedClip.date === this.selectedDate
+      && ranges.some(range => range.start === this.selectedClip.start && range.end === this.selectedClip.end)
       ? this.selectedClip
       : null;
-    const preview = selected || ranges[ranges.length - 1] || null;
     const { start: dayStart, duration: dayDuration } = this.timelineDayBounds();
     const selectedTime = this.timelineInitialTime(ranges, dayStart);
+    const preview = selected || this.rangeForTime(selectedTime, ranges);
+    const emptyMessage = this.loading || this.data?.catalog_refresh_pending
+      ? "Checking for recordings…" : "No recordings for this date";
     const detectionLabels = new Set();
-    const markers = this.renderAIDetectionMarkers(this.camera?.ai_detections || [], detectionLabels);
+    const detections = this.timelineDay(this.selectedDate)?.ai_detections || this.camera?.ai_detections || [];
+    const markers = this.renderAIDetectionMarkers(detections, detectionLabels);
     const detectionLegend = [...detectionLabels].map((label) => `<b></b><span>${this.escape(label)}</span>`).join("");
     const hasPeople = detectionLabels.has("Person detection");
     const player = selected?.signed_playback_url
@@ -817,12 +1003,23 @@ class TuyaRecordingsPanel extends HTMLElement {
             ${preview.signed_thumbnail_url ? `<img src="${this.escape(preview.signed_thumbnail_url)}" alt="">` : '<ha-icon icon="mdi:cctv"></ha-icon>'}
             <span class="play-mark"><ha-icon icon="mdi:play-circle"></ha-icon></span>
           </button>`
-        : '<div class="timeline-poster timeline-empty-player" role="img" aria-label="No recordings for this date"><ha-icon icon="mdi:cctv-off"></ha-icon><span>No recordings for this date</span></div>';
+        : `<div class="timeline-poster timeline-empty-player" role="status"><ha-icon icon="mdi:cctv-off"></ha-icon><span>${emptyMessage}</span></div>`;
     return `<section class="timeline-view" aria-label="SD card timeline">
       <div class="timeline-player">${player}</div>
       <div class="timeline-shell">
+        <div class="time-ruler-wrap">
+          <div id="recording-timeline" class="time-ruler" role="slider" tabindex="0" aria-label="Recording timeline" aria-valuemin="0" aria-valuemax="${dayDuration}">
+            <div class="time-ruler-content" style="width:${this.timelineWidth}px">
+              ${this.renderTimelineHours()}
+              <div class="recording-lane" aria-label="Recordings">${this.renderRecordingSegments(ranges)}</div>
+              <div class="detection-lane" aria-label="${hasPeople ? "Person detection" : "Detections"}">${markers}</div>
+            </div>
+          </div>
+          <div class="timeline-playhead" aria-hidden="true"></div>
+        </div>
         <div class="timeline-heading">
           <span id="timeline-clock">${this.escape(this.formatTime(selectedTime))}</span>
+          <div class="timeline-legend">${ranges.length ? `<i></i><span>Recorded video</span>${detectionLegend}` : '<span>No recorded video on this day</span>'}</div>
           <div class="person-navigation">
             ${hasPeople ? `<div class="timeline-control-group" role="group" aria-labelledby="person-control-label">
               <span id="person-control-label" class="timeline-control-label">Person detection</span>
@@ -840,17 +1037,6 @@ class TuyaRecordingsPanel extends HTMLElement {
             </div>
           </div>
         </div>
-        <div class="time-ruler-wrap">
-          <div id="recording-timeline" class="time-ruler" role="slider" tabindex="0" aria-label="Recording timeline" aria-valuemin="0" aria-valuemax="${dayDuration}">
-            <div class="time-ruler-content" style="width:${this.timelineWidth}px">
-              ${this.renderTimelineHours()}
-              <div class="recording-lane" aria-label="Recordings">${this.renderRecordingSegments(ranges)}</div>
-              <div class="detection-lane" aria-label="${hasPeople ? "Person detection" : "Detections"}">${markers}</div>
-            </div>
-          </div>
-          <div class="timeline-playhead" aria-hidden="true"></div>
-        </div>
-        <div class="timeline-legend">${ranges.length ? `<i></i><span>Recorded video</span>${detectionLegend}` : '<span>No recorded video on this day</span>'}</div>
       </div>
     </section>`;
   }
@@ -876,17 +1062,14 @@ class TuyaRecordingsPanel extends HTMLElement {
       (current, range) => !current || range.end > current.end ? range : current,
       null,
     );
-    if (this.selectedDate !== this.localDateString(new Date())) {
-      return latest?.start || dayStart + 43200;
-    }
+    if (latest) return Math.max(dayStart, latest.start);
+    if (this.selectedDate !== this.dateAtEpoch(Date.now() / 1000)) return dayStart + 43200;
     const now = Math.min(Date.now() / 1000, this.timelineDayBounds().end - 1);
-    // Keep a current day parked at "now", but do not hide every segment when
-    // the camera's latest catalog response is hours behind the clock.
-    return latest && now - latest.end > 15 * 60 ? latest.start : now;
+    return Math.max(dayStart, now);
   }
 
-  renderTimelineHours() {
-    const { start, duration } = this.timelineDayBounds();
+  renderTimelineHours(bounds = this.timelineDayBounds()) {
+    const { start, duration } = bounds;
     return Array.from({ length: Math.floor(duration / 3600) + 1 }, (_, hour) => {
       const label = new Intl.DateTimeFormat(this._hass?.locale?.language || undefined, {
         hour: "numeric",
@@ -897,22 +1080,22 @@ class TuyaRecordingsPanel extends HTMLElement {
     }).join("");
   }
 
-  renderRecordingSegments(ranges) {
-    const { start: dayStart, end: dayEnd, duration } = this.timelineDayBounds();
+  renderRecordingSegments(ranges, bounds = this.timelineDayBounds()) {
+    const { start: dayStart, end: dayEnd, duration } = bounds;
     return ranges.map((range) => {
       const start = Math.max(dayStart, Number(range.start));
       const end = Math.min(dayEnd, Number(range.end));
       const left = ((start - dayStart) / duration) * 100;
-      const width = Math.max(0.14, ((end - start) / duration) * 100);
+      const width = ((end - start) / duration) * 100;
       return `<button class="recording-segment" type="button" data-start="${range.start}" data-end="${range.end}" style="left:${left}%;width:${width}%" aria-label="Play recording at ${this.escape(this.formatTime(range.start))}"></button>`;
     }).join("");
   }
 
   get timelineWidth() { return 2880 * (this.timelineZoom || 1); }
 
-  renderAIDetectionMarkers(detections, legend = new Set()) {
-    const { start: dayStart, end: dayEnd, duration } = this.timelineDayBounds();
-    const groups = [];
+  renderAIDetectionMarkers(detections, legend = new Set(), bounds = this.timelineDayBounds()) {
+    const { start: dayStart, end: dayEnd, duration } = bounds;
+    const markers = [];
     for (const detection of [...detections].sort((a, b) => a.start - b.start)) {
       const detectedAt = Number(detection?.start);
       const point = detection?.end === undefined;
@@ -923,17 +1106,10 @@ class TuyaRecordingsPanel extends HTMLElement {
       const code = rawCode.startsWith("camera_event_") ? `Camera event ${rawCode.slice(13)}` : rawCode;
       const category = rawCode === "person" ? "Person detection" : rawCode.startsWith("camera_event_") ? "Camera event" : "AI detection";
       legend.add(category);
-      const previous = groups.at(-1);
-      if (previous && previous.category === category && (left - previous.left) * this.timelineWidth / 100 < 22) {
-        previous.count++;
-      } else {
-        groups.push({left, category, count: 1, label: `${rawCode === "person" ? category : code} at ${this.formatTime(detectedAt)}`});
-      }
+      const text = this.escape(`${rawCode === "person" ? category : code} at ${this.formatTime(detectedAt)}`);
+      markers.push(`<span class="person-detection-marker" style="left:${left}%" title="${text}" aria-label="${text}"></span>`);
     }
-    return groups.map(({left, category, count, label}) => {
-      const text = this.escape(count > 1 ? `${category}: ${count} nearby events; first ${label}` : label);
-      return `<span class="person-detection-marker" style="left:${left}%" ${count > 1 ? 'data-count' : ''} title="${text}" aria-label="${text}">${count > 1 ? count : ""}</span>`;
-    }).join("");
+    return markers.join("");
   }
 
   renderStats(stats) {
@@ -988,7 +1164,7 @@ class TuyaRecordingsPanel extends HTMLElement {
         <div class="thumb">
           ${
             isPlaying
-              ? (clip.signed_playback_url ? this.renderPlayer(clip, "clip-video") : '<div class="no-video">Preparing playback...</div>')
+              ? (this.selectedClip.signed_playback_url ? this.renderPlayer(this.selectedClip, "clip-video") : '<div class="no-video">Preparing playback...</div>')
               : `${clip.signed_thumbnail_url ? `<img src="${this.escape(clip.signed_thumbnail_url)}" loading="lazy" alt="">` : `<div class="missing-thumb"><ha-icon icon="${pending ? "mdi:clock-outline" : "mdi:cctv"}"></ha-icon></div>`}${playable ? '<span class="play-mark"><ha-icon icon="mdi:play-circle"></ha-icon></span>' : ''}<span class="badge">${this.escape(this.formatDuration(clip.duration))}</span>`
           }
         </div>
@@ -1192,7 +1368,10 @@ class TuyaRecordingsPanel extends HTMLElement {
     const revision = this.playbackRevision;
     try {
       this.debugPlayback("player-import", this.selectedClip);
-      const { attachCameraPlayer, CAMERA_PLAYER_BUILD } = await import('/tuya_recordings_static/camera-player.js?v=20261201-seek-recovery');
+      const playerModule = ASSET_REVISION
+        ? `/tuya_recordings_static/camera-player-${ASSET_REVISION}.js`
+        : '/tuya_recordings_static/camera-player.js?v=20261202-seek-reconciliation';
+      const { attachCameraPlayer, CAMERA_PLAYER_BUILD } = await import(playerModule);
       if (revision !== this.playbackRevision || !video.isConnected) return;
       this.disposePlayer?.();
       this.disposePlayer = null;
@@ -1202,8 +1381,9 @@ class TuyaRecordingsPanel extends HTMLElement {
       this.disposePlayer = attachCameraPlayer(video, this.selectedClip, path => this.signPath(path), {
         autoplay,
         mode: this.timelineMode ? "timeline" : "clip",
-        initialOffset: this.timelineMode ? Math.max(0, Number(this.selectedClip.play_time || this.selectedClip.start) - this.selectedClip.start) : 0,
+        initialOffset: Math.max(0, Number(this.selectedClip.play_time ?? this.selectedClip.start) - this.selectedClip.start),
         onPosition: epoch => this.updateTimelinePlayhead(epoch),
+        onSeekResolved: epoch => this.timeline?.expectPlaybackAt?.(epoch),
         debug: detail => this.debugPlayback("playback", this.selectedClip, detail),
       });
       this.playerVideo = video;
@@ -1273,7 +1453,7 @@ class TuyaRecordingsPanel extends HTMLElement {
     }
   }
 
-  async openClip(clip) {
+  async openClip(clip, autoplay = true) {
     if (!clip.playback_url || (this.data?.stats?.cache_only && !clip.cached)) return;
     this.stopPlayback();
     const revision = this.playbackRevision;
@@ -1286,7 +1466,7 @@ class TuyaRecordingsPanel extends HTMLElement {
       this.selectedClip = clip;
       this.selectedCamera = clip.dev_id;
       this.selectedDate = clip.date || this.selectedDate;
-      this.autoplaySelectedClip = true;
+      this.autoplaySelectedClip = autoplay;
       this.debugPlayback("signed", clip);
       this.render();
     } catch (error) {
@@ -1384,7 +1564,9 @@ class TuyaRecordingsPanel extends HTMLElement {
       this.render();
       return;
     }
-    const clip = { ...range, play_time: Math.max(range.start, Math.min(range.end - 1, Math.floor(playTime))) };
+    const {start, end} = this.timelineDayBounds();
+    const clip = { ...range, date: this.selectedDate,
+      play_time: Math.max(start, range.start, Math.min(end - 1, range.end - 1, Math.floor(playTime))) };
     if (this.disposePlayer?.playClip) {
       this.selectedClip = clip;
       this.error = "";
@@ -1411,18 +1593,58 @@ class TuyaRecordingsPanel extends HTMLElement {
     let pointerId = null;
     let dragStartX = 0;
     let dragStartScroll = 0;
+    let dragStartEpoch = 0;
     let followPlayback = true;
     let playbackUpdatesSuspended = false;
     let expectedPlaybackTime = null;
+    const continuous = this.data?.continuous_timeline === true;
+    const lastDay = this.dateAtEpoch(Date.now() / 1000);
+    let axisStart = dayStart;
+    let axisDuration = dayDuration;
+    let axisDate = "";
+    let keySettleTimer;
+    const pixelsPerSecond = () => this.timelineWidth / 86400;
     const scrollWidth = () => Math.max(1, container.scrollWidth - container.clientWidth);
-    const epochAtPlayhead = () => dayStart + (container.scrollLeft / scrollWidth()) * dayDuration;
+    const epochAtPlayhead = () => axisStart + (container.scrollLeft / scrollWidth()) * axisDuration;
+    const buildAxis = (date) => {
+      axisDate = date;
+      const days = [-1, 0, 1].map(delta => this.adjacentDate(date, delta)).filter(key => key <= lastDay);
+      axisStart = this.timelineDayBounds(days[0]).start;
+      axisDuration = this.timelineDayBounds(days.at(-1)).end - axisStart;
+      content.style.width = `${axisDuration * pixelsPerSecond()}px`;
+      content.innerHTML = days.map(key => {
+        const bounds = this.timelineDayBounds(key);
+        const camera = this.timelineDay(key) || (key === this.data.selected_date ? this.camera : null);
+        const pieces = (camera?.recording_ranges || []).filter(item => item.start < bounds.end && item.end > bounds.start);
+        const left = (bounds.start - axisStart) / axisDuration * 100;
+        const width = bounds.duration / axisDuration * 100;
+        return `<div style="position:absolute;top:0;bottom:0;left:${left}%;width:${width}%">
+          ${this.renderTimelineHours(bounds)}
+          <div class="recording-lane" aria-label="Recordings">${this.renderRecordingSegments(pieces, bounds)}</div>
+          <div class="detection-lane" aria-label="Detections">${this.renderAIDetectionMarkers(camera?.ai_detections || [], new Set(), bounds)}</div>
+        </div>`;
+      }).join("");
+    };
     const displayTime = (epoch) => {
+      const date = continuous ? this.dateAtEpoch(epoch) : this.selectedDate;
+      if (date !== this.selectedDate) {
+        this.selectedDate = date;
+        const label = this.shadowRoot.querySelector("#date span");
+        if (label) label.textContent = this.formatDisplayDate(date);
+      }
+      const bounds = continuous ? this.timelineDayBounds(date) : {start: dayStart, duration: dayDuration};
       const clock = this.shadowRoot.getElementById("timeline-clock");
       if (clock) clock.textContent = this.formatTime(epoch);
-      container.setAttribute("aria-valuenow", String(Math.max(0, Math.min(dayDuration, Math.round(epoch - dayStart)))));
+      container.setAttribute("aria-valuemax", String(bounds.duration));
+      container.setAttribute("aria-valuenow", String(Math.max(0, Math.min(bounds.duration, Math.round(epoch - bounds.start)))));
     };
     const applyTime = (epoch) => {
-      container.scrollLeft = Math.max(0, Math.min(scrollWidth(), ((epoch - dayStart) / dayDuration) * scrollWidth()));
+      if (continuous) {
+        epoch = Math.max(86400, Math.min(this.timelineDayBounds(lastDay).end - 1, epoch));
+        const date = this.dateAtEpoch(epoch);
+        if (date !== axisDate) buildAxis(date);
+      }
+      container.scrollLeft = Math.max(0, Math.min(scrollWidth(), ((epoch - axisStart) / axisDuration) * scrollWidth()));
       displayTime(epoch);
     };
     const setTime = (epoch) => {
@@ -1452,17 +1674,46 @@ class TuyaRecordingsPanel extends HTMLElement {
         date: this.selectedDate,
         time: epoch,
       };
+      if (continuous) {
+        window.clearTimeout(keySettleTimer);
+        keySettleTimer = window.setTimeout(() => void settleDay(), 250);
+      }
+    };
+    const onWheel = (event) => {
+      if (!continuous || dragging || event.ctrlKey || (!event.deltaX && !event.shiftKey)) return;
+      event.preventDefault();
+      followPlayback = false;
+      playbackUpdatesSuspended = true;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? container.clientWidth : 1;
+      applyTime(epochAtPlayhead() + (event.deltaX || event.deltaY) * unit / pixelsPerSecond());
+      this.timelineAnchor = {camera: this.selectedCamera, date: this.selectedDate, time: epochAtPlayhead()};
+      window.clearTimeout(keySettleTimer);
+      keySettleTimer = window.setTimeout(() => void settleDay(), 250);
     };
     const epochAtPointer = (clientX) => {
       const bounds = container.getBoundingClientRect();
       const offsetFromPlayhead = clientX - bounds.left - (bounds.width / 2);
       const scroll = Math.max(0, Math.min(scrollWidth(), container.scrollLeft + offsetFromPlayhead));
-      return dayStart + (scroll / scrollWidth()) * dayDuration;
+      return axisStart + (scroll / scrollWidth()) * axisDuration;
+    };
+    const settleDay = async () => {
+      if (!continuous || this.timelineDay(this.selectedDate) || this.data.selected_date === this.selectedDate) return;
+      if (this.loading) {
+        keySettleTimer = window.setTimeout(() => void settleDay(), 250);
+        return;
+      }
+      if (this.selectedClip) {
+        this.stopPlayback();
+        this.selectedClip = null;
+      }
+      await this.loadData({quiet: true});
     };
     const playAt = async (epoch) => {
-      const range = this.rangeForTime(epoch, ranges);
+      const dayRanges = continuous ? this.recordingRanges : ranges;
+      const range = this.rangeForTime(epoch, dayRanges);
       if (!range) {
         this.disposePlayer?.pause?.();
+        await settleDay();
         return;
       }
       // The SD catalog naturally contains gaps. Resume from the nearest
@@ -1488,6 +1739,7 @@ class TuyaRecordingsPanel extends HTMLElement {
       try { container.setPointerCapture?.(pointerId); } catch (_error) {}
       dragStartX = event.clientX;
       dragStartScroll = container.scrollLeft;
+      dragStartEpoch = epochAtPlayhead();
       this.timelineAnchor = {
         camera: this.selectedCamera,
         date: this.selectedDate,
@@ -1501,7 +1753,8 @@ class TuyaRecordingsPanel extends HTMLElement {
       if (Math.abs(delta) >= 4) dragMoved = true;
       if (!dragMoved) return;
       event.preventDefault();
-      container.scrollLeft = Math.max(0, Math.min(scrollWidth(), dragStartScroll + delta));
+      if (continuous) applyTime(dragStartEpoch + delta / pixelsPerSecond());
+      else container.scrollLeft = Math.max(0, Math.min(scrollWidth(), dragStartScroll + delta));
       this.timelineAnchor = {
         camera: this.selectedCamera,
         date: this.selectedDate,
@@ -1562,6 +1815,7 @@ class TuyaRecordingsPanel extends HTMLElement {
     };
     container.addEventListener("scroll", onScroll, { passive: true });
     container.addEventListener("keydown", onKeyDown);
+    container.addEventListener("wheel", onWheel, {passive: false});
     container.addEventListener("pointerdown", onPointerDown);
     // The window listener owns the drag after the initial press, including
     // when the pointer leaves the visible ruler.
@@ -1588,15 +1842,17 @@ class TuyaRecordingsPanel extends HTMLElement {
         applyTime(epoch);
       },
       destroy: () => {
+        window.clearTimeout(keySettleTimer);
         cancelAnimationFrame(scrollFrame);
         container.removeEventListener("scroll", onScroll);
         container.removeEventListener("keydown", onKeyDown);
+        container.removeEventListener("wheel", onWheel);
         container.removeEventListener("pointerdown", onPointerDown);
         container.removeEventListener("pointerdown", addGlobalPointerListeners);
         removeGlobalPointerListeners();
       },
     };
-    const personTimes = [...new Set((this.camera?.ai_detections || [])
+    const personTimes = [...new Set((this.timelineDay(this.selectedDate)?.ai_detections || this.camera?.ai_detections || [])
       .filter(item => item.ai_code === "person" && item.start >= dayStart && item.start < dayStart + dayDuration)
       .map(item => item.start))].sort((a, b) => a - b);
     const jump = async (direction) => {
@@ -1623,8 +1879,11 @@ class TuyaRecordingsPanel extends HTMLElement {
     const zoom = (factor) => {
       const epoch = epochAtPlayhead();
       this.timelineZoom = Math.min(64, Math.max(1, (this.timelineZoom || 1) * factor));
-      content.style.width = `${this.timelineWidth}px`;
-      content.querySelector(".detection-lane").innerHTML = this.renderAIDetectionMarkers(this.camera?.ai_detections || []);
+      if (continuous) buildAxis(this.selectedDate);
+      else {
+        content.style.width = `${this.timelineWidth}px`;
+        content.querySelector(".detection-lane").innerHTML = this.renderAIDetectionMarkers(this.camera?.ai_detections || []);
+      }
       applyTime(epoch);
       updateZoom();
     };
@@ -1806,4 +2065,7 @@ if (!customElements.get("tuya-recordings-panel")) {
 }
 if (!customElements.get("tuya-recordings-panel-v2")) {
   customElements.define("tuya-recordings-panel-v2", class extends TuyaRecordingsPanel {});
+}
+if (ASSET_REVISION && !customElements.get(`tuya-recordings-panel-v2-${ASSET_REVISION}`)) {
+  customElements.define(`tuya-recordings-panel-v2-${ASSET_REVISION}`, class extends TuyaRecordingsPanel {});
 }

@@ -15,7 +15,8 @@ def test_backfill_discovers_and_downloads_older_days_newest_first(monkeypatch, t
     monkeypatch.setattr(module, "CAMERA_COMMANDS", CameraCommandQueue())
     monkeypatch.setattr(module, "MEDIA_SYNC_INTER_ATTEMPT_DELAY", 0)
     client = module.TuyaRecordingsClient({"media_sync_enabled": True, "lookback_days": 5},
-                                        media_storage_path=tmp_path)
+                                        media_storage_path=tmp_path,
+                                        recordings_backend=SimpleNamespace())
     today = module.dt_util.now().date()
     now = datetime.now(timezone.utc).isoformat()
     client._camera_index_cache = {"cameras": [{"devId": "camera", "clips": [],
@@ -110,7 +111,7 @@ def test_sync_does_not_continue_after_cancellation_or_auth_failure(monkeypatch, 
     assert not client._media_sync_lock.locked()
 
 
-@pytest.mark.parametrize("race", [False, True])
+@pytest.mark.parametrize("race", [False, True, "busy"])
 def test_sync_defers_cooldown_without_failure_and_resumes_next_pass(monkeypatch, tmp_path, race):
     clock = [0.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
@@ -134,7 +135,8 @@ def test_sync_defers_cooldown_without_failure_and_resumes_next_pass(monkeypatch,
     calls = []
     def download(dev, *args, **kwargs):
         if race and not calls and clock[0] == 0 and dev == "sleeping":
-            cooldown()
+            if race is True:
+                cooldown()
             raise module.CameraWorkBusy("cooldown began after selection")
         calls.append(dev)
     monkeypatch.setattr(client, "download_clip", download)
@@ -144,7 +146,7 @@ def test_sync_defers_cooldown_without_failure_and_resumes_next_pass(monkeypatch,
     assert result["downloaded"] == 1
     assert client._media_failures == {}
     cleanup.assert_not_called()
-    assert commands.wake_report_on_cooldown("sleeping")
+    assert commands.wake_report_on_cooldown("sleeping") == (race != "busy")
     clock[0] = 61
     calls.clear()
     result = client.sync_recordings()

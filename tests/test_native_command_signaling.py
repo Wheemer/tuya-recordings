@@ -254,6 +254,20 @@ async def test_large_coalesced_records_keep_the_fixed_receive_buffer():
         await c.async_close()
 
 
+@pytest.mark.asyncio
+async def test_bad_json_record_does_not_drop_the_next_framed_answer():
+    received = []
+    c = command(received.append)
+    answer = message("answer", sdp="fixture")
+    try:
+        invalid = bytes.fromhex("0001000178000000")
+        c._receive(encrypt_record(OFFER_KEY, invalid + record(answer)))
+        assert c._invalid == 1
+        assert received == [answer]
+    finally:
+        await c.async_close()
+
+
 class Peer:
     """Actual encrypted TCP framing and KCP; no production media router."""
 
@@ -772,7 +786,10 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                 if mode == "candidate_resend":
                     self.candidates.append(candidate)
                     if len(self.candidates) == 2:
-                        assert peer.offers and session._command._channel.pending_count == 0
+                        # The fixture's TCP peer runs concurrently with the MQTT resend.
+                        async with asyncio.timeout(1):
+                            while not peer.offers or session._command._channel.pending_count:
+                                await asyncio.sleep(0.001)
                         assert session._command._last_ack.startswith("TCP:")
                         assert self.candidates[0] == candidate
                         self._consume(encode_payload(config.local_key.encode(), 1, b"test",

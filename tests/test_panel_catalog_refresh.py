@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import json
 from datetime import date
+from types import SimpleNamespace
 
 from custom_components.tuya_recordings.http import TuyaRecordingsPanelDataView
 
@@ -62,5 +64,40 @@ def test_panel_catalog_refresh_respects_camera_cooldown():
             {"cameras": [{"devId": "camera"}]},
         ) is False
         assert client.calls == 0
+
+    asyncio.run(run())
+
+
+def test_cached_panel_request_serves_saved_ranges_without_camera_or_history(tmp_path, monkeypatch):
+    from custom_components.tuya_recordings import http
+    from test_panel_data import FakeClient, FakePlayableBackend
+
+    async def run():
+        day = date(2026, 9, 22)
+        start, end = http._panel_day_bounds(day)
+        hass = FakeHass()
+        client = FakeClient(tmp_path)
+        client.media_sync_enabled = False
+        client.background_work_paused = False
+        client._recordings_backend = FakePlayableBackend()
+        client._backend = SimpleNamespace(person_notification_times=unexpected)
+        client.cached_camera_index = lambda: {"cameras": [{"devId": "camera", "clips": [
+            {"date": day.isoformat(), "start": start + 10, "end": start + 40},
+        ]}]}
+        client.browse_refresh_failed = lambda _: False
+        view = TuyaRecordingsPanelDataView(hass)
+        view._notification_loaded = True
+        view._notification_markers[("account", "camera", start, end)] = (float("inf"), ())
+        monkeypatch.setattr(view, "_client", lambda *_: client)
+        monkeypatch.setattr(view, "_schedule_catalog_refresh", unexpected)
+        monkeypatch.setattr(http, "_account_clients", lambda _: {"account": {"client": client}})
+        for flags in ({"cache_only": "1", "month": "2026-09"}, {}):
+            request = SimpleNamespace(query={"camera": "camera", "date": day.isoformat(), **flags})
+            data = json.loads((await view.get(request)).text)
+            assert data["cameras"][0]["recording_ranges"][0]["start"] == start + 10
+            assert not data["catalog_refresh_pending"] and not data["notification_refresh_pending"]
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("A warm panel must not schedule catalog work")
 
     asyncio.run(run())

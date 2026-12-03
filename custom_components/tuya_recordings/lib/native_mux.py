@@ -1044,6 +1044,12 @@ class NativePlaybackInteractiveBrowserMuxer:
                 raise NativeMuxError("Interactive playback generation is invalid")
             if type(position) is not int or position < 0:
                 raise NativeMuxError("Interactive playback position is invalid")
+            if type(info.get("recovered_seek")) is int:
+                self.chunk_callback({
+                    "type": "seek-recovered",
+                    "seek_id": info["recovered_seek"],
+                    "position": position,
+                })
             self._replace_muxer(generation, position)
             assert self._muxer is not None
             self._muxer.handle_event(event)

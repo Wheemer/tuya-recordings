@@ -103,11 +103,16 @@ def main() -> None:
                           const panel = document.createElement('tuya-recordings-panel');
                           document.body.append(panel);
                           const services = [];
+                          const panelRequests = [];
                           let apiCalls = 0;
                           const states = {'switch.tuya_recordings_pause_camera_activity': {state: 'off'}};
                           panel._hass = {
                             locale: {language: 'en', time_format: '12'}, states,
-                            callApi: async () => { apiCalls += 1; return panel.data; },
+                            callApi: async (_, path) => {
+                              apiCalls += 1;
+                              panelRequests.push(path);
+                              return panel.data;
+                            },
                             callService: async (domain, service, data) => {
                               services.push({domain, service, data});
                               states['switch.tuya_recordings_pause_camera_activity'].state = service === 'turn_on' ? 'on' : 'off';
@@ -134,15 +139,18 @@ def main() -> None:
                           const playbackRefreshCalls = apiCalls;
                           panel.selectedClip = null;
                           panel.data.on_demand = true;
+                          panel.data.selected_date = panel.selectedDate;
                           await panel.refreshIdleData();
                           const onDemandRefreshCalls = apiCalls;
+                          const onDemandCacheOnly = panelRequests.at(-1).includes('cache_only=1');
                           panel.data.on_demand = false;
                           const root = panel.shadowRoot;
                           const pauseBefore = root.querySelector('#pause-toggle').textContent.trim();
                           root.querySelector('#pause-toggle').click();
                           await new Promise(resolve => setTimeout(resolve, 0));
                           const pauseAfter = root.querySelector('#pause-toggle').textContent.trim();
-                          return {pauseBefore, pauseAfter, services, idleRefreshCalls, playbackRefreshCalls, onDemandRefreshCalls};
+                          return {pauseBefore, pauseAfter, services, idleRefreshCalls, playbackRefreshCalls,
+                            onDemandRefreshCalls, onDemandCacheOnly};
                         }""",
                         {"base": f"http://127.0.0.1:{server.server_port}"},
                     )
@@ -234,7 +242,8 @@ def main() -> None:
                     assert report["services"][0]["service"] == "turn_on"
                     assert report["idleRefreshCalls"] == 1
                     assert report["playbackRefreshCalls"] == 1
-                    assert report["onDemandRefreshCalls"] == 1
+                    assert report["onDemandRefreshCalls"] == 2
+                    assert report["onDemandCacheOnly"]
                     assert geometry["controlsRight"] <= width + 1
                     assert all(height >= 40 for height in geometry["buttons"])
                     assert geometry["fullscreen"] and geometry["volume"]

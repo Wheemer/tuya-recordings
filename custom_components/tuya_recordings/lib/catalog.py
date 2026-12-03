@@ -1,6 +1,7 @@
 """Bounded newest-first catalog scheduling, separate from image/video transfer."""
 
 from datetime import date, datetime, timedelta
+from itertools import zip_longest
 
 CATALOG_FAILURE_BACKOFFS = (
     timedelta(minutes=2),
@@ -87,3 +88,63 @@ def catalog_queries(cameras: list[dict], *, today: date, now: datetime, days: in
     selected.extend(backlog[:limit - len(selected)])
     selected.extend((dev_id, day) for _, dev_id, day in recent[recent_count:recent_count + limit - len(selected)])
     return selected
+
+
+def month_backfill_queries(cameras, *, today, now, cutoff, zone, limit):
+    """Plan bounded month discovery and ranges from positive recording days."""
+    if limit < 1:
+        return []
+    discovered = {}
+    discovery = []
+    last_day_at = last_month_at = float("-inf")
+    current_month = today.replace(day=1)
+    for camera in cameras:
+        dev_id = camera.get("devId")
+        if not dev_id or not catalog_camera_available(camera, now):
+            continue
+        scanned = camera.get("catalogDays") or {}
+        months = camera.get("recordingMonths") or {}
+        checks = camera.get("recordingMonthScans") or {}
+        for stamp, value in scanned.items():
+            checked = _timestamp(value)
+            if isinstance(stamp, str) and stamp < today.isoformat() and checked is not None:
+                last_day_at = max(last_day_at, checked.timestamp())
+        last = max((stamp.timestamp() for value in checks.values() if (stamp := _timestamp(value)) is not None),
+                   default=float("-inf"))
+        last_month_at = max(last_month_at, last)
+        for dates in months.values():
+            if not isinstance(dates, list):
+                continue
+            for stamp in dates:
+                try:
+                    day = date.fromisoformat(stamp)
+                except (TypeError, ValueError):
+                    continue
+                if not cutoff <= day < today:
+                    continue
+                checked = _timestamp(scanned.get(stamp))
+                if checked is None or checked.astimezone(zone).date() <= day:
+                    discovered[(dev_id, day, False)] = checked is not None
+        retry = _timestamp(camera.get("catalogMonthRetryAfter"))
+        if retry is not None and retry > now:
+            continue
+        month = current_month
+        while month >= cutoff.replace(day=1):
+            key = month.strftime("%Y-%m")
+            checked = _timestamp(checks.get(key))
+            completed = checked is not None and checked.astimezone(zone).date() >= (
+                today if month == current_month else (month + timedelta(days=32)).replace(day=1)
+            )
+            if key not in months or not completed:
+                discovery.append((last, dev_id, month))
+                break
+            if month == cutoff.replace(day=1):
+                break
+            month = (month - timedelta(days=1)).replace(day=1)
+    days = sorted(discovered, key=lambda work: (discovered[work], -work[1].toordinal(), work[0]))
+    discovery.sort()
+    months = [(dev, month, True) for _, dev, month in discovery]
+    # Use persisted completions to give the other kind the next shared slot,
+    # even when a restart interrupts discovery with a large known-day backlog.
+    first, second = (months, days) if last_month_at <= last_day_at else (days, months)
+    return [work for pair in zip_longest(first, second) for work in pair if work is not None][:limit]

@@ -43,6 +43,33 @@ class FakePlayableBackend:
     name = "apk-native"
     clip_playback_available = True
 
+
+def test_on_demand_day_keeps_calendar_without_probing_local_media(tmp_path, monkeypatch):
+    client = FakeClient(tmp_path)
+    client.media_sync_enabled = False
+    client.media_storage_path = tmp_path
+    client._recordings_backend = FakePlayableBackend()
+
+    def unexpected(*_):
+        pytest.fail("The on-demand timeline must not probe the media directory")
+
+    monkeypatch.setattr(client, "clip_path", unexpected)
+    monkeypatch.setattr(client, "thumbnail_path", unexpected)
+    monkeypatch.setattr("custom_components.tuya_recordings.http._ready_file_sizes", unexpected)
+    monkeypatch.setattr("custom_components.tuya_recordings.http._add_storage_stats", unexpected)
+    clips = [{"start": i * 60, "end": i * 60 + 30, "date": "2026-09-20"} for i in range(1, 10_001)]
+    clips.extend([
+        {"start": 599_990, "end": 600_010, "date": "2026-09-20"},
+        {"start": 600_030, "end": 600_060, "date": "2026-09-21"},
+        {"start": 600_100, "end": 600_130, "date": "2026-09-22"},
+    ])
+    data = build_panel_data(client, {"cameras": [{"devId": "camera", "clips": clips,
+        "recordingMonths": {"2026-09": ["2026-09-23"]}}]}, timeline_bounds=(600_000, 600_100))
+    camera = data["cameras"][0]
+    assert [row["start"] for row in camera["recording_ranges"]] == [599_990, 600_000, 600_030]
+    assert camera["dates"] == ["2026-09-23", "2026-09-22", "2026-09-21", "2026-09-20"]
+
+
 @pytest.mark.parametrize("mapped_media_root", [True, False])
 def test_build_panel_data_marks_cached_files(tmp_path, mapped_media_root):
     client = FakeClient(tmp_path)

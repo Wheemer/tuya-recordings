@@ -372,6 +372,7 @@ class NativePlaybackRequest:
     media_format: NativeMediaFormat = NativeMediaFormat.DECODED_YUV_PCM
     catalog_day: date | None = None
     encryption_uuid: str = ""
+    seek_id: int | None = None
 
     def validate(self) -> "NativePlaybackRequest":
         for name, value in (("start", self.start), ("end", self.end)):

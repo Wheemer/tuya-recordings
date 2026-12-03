@@ -218,7 +218,12 @@ class NativeCommandSignaling:
                     payload = bytes(self._buffer[4:4 + length])
                     del self._buffer[:size]
                     if kind == 1:
-                        self._dispatch(json.loads(payload))
+                        try:
+                            self._dispatch(json.loads(payload))
+                        except (ValueError, UnicodeError, TypeError) as error:
+                            # A complete record cannot desynchronize the next one.
+                            self._invalid += 1
+                            self._failure = type(error).__name__
         except (ValueError, UnicodeError, TypeError, TuyaIpcP2pError) as error:
             self._invalid += 1
             self._failure = type(error).__name__

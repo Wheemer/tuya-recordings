@@ -16,7 +16,7 @@ from test_panel_data import FakeClient, FakePlayableBackend
 from custom_components.tuya_recordings.client import TuyaRecordingsClient
 from custom_components.tuya_recordings.lib.commands import on_demand_offer_retries
 from custom_components.tuya_recordings.http import _add_notification_markers, build_panel_data
-from custom_components.tuya_recordings.lib.notification_history import person_history
+from custom_components.tuya_recordings.lib.notification_history import PersonHistoryIncomplete, person_history
 from custom_components.tuya_recordings.lib.native_backend import ApkNativeRecordingBackend, NativeCameraSessionProvider
 from custom_components.tuya_recordings.lib.native_detections import merge_detection_rows
 from custom_components.tuya_recordings.lib.native_gateway import _person_playback_event_ids, _playback_event_ids
@@ -167,19 +167,194 @@ async def test_panel_notification_fetch_does_not_block_or_duplicate_requests():
             return lookup(*args)
 
     view = TuyaRecordingsPanelDataView(Hass())
-    camera = {"dev_id": "a", "ai_detections": [], "recording_ranges": [{"start": BASE, "end": BASE + 30}]}
+    camera = {"dev_id": "a", "ai_detections": [], "recording_ranges": []}
+    data = {"day_start": BASE, "day_end": BASE + 60}
 
     def lookup(*_):
         return (BASE + 10,)
 
-    assert view._notification_data(camera, lookup, BASE, BASE + 60)
-    assert view._notification_data(camera, lookup, BASE, BASE + 60)
+    view._populate_notification_markers(data, "account", camera, lookup, day_refresh_pending=False, allow_fetch=True)
+    assert view._notification_refresh_task is None
+    for _ in range(2):
+        view._populate_notification_markers(data, "account", camera, lookup, day_refresh_pending=True, allow_fetch=True)
+        assert data["notification_refresh_pending"]
     assert camera["ai_detections"] == []
     ready.set()
     await view._notification_refresh_task
     assert len(calls) == 1
-    assert not view._notification_data(camera, lookup, BASE, BASE + 60)
+    assert camera["ai_detections"] == []
+    camera["recording_ranges"] = [{"start": BASE, "end": BASE + 30}]
+    assert not view._notification_data("account", camera, lookup, BASE, BASE + 60)
     assert camera["ai_detections"][0]["start"] == BASE + 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fast", [True, False])
+async def test_first_paint_wait_uses_history_cache_without_cancelling_slow_lookup(monkeypatch, fast):
+    from custom_components.tuya_recordings import http
+
+    ready = asyncio.Event()
+    calls = []
+
+    class Hass:
+        async_create_task = staticmethod(asyncio.create_task)
+
+        async def async_add_executor_job(self, lookup, *args):
+            calls.append(args)
+            await ready.wait()
+            return lookup(*args)
+
+    monkeypatch.setattr(http, "_MARKER_FIRST_PAINT_WAIT", 0.1 if fast else 0)
+    view = http.TuyaRecordingsPanelDataView(Hass())
+    camera = {"dev_id": "a", "ai_detections": [], "recording_ranges": [{"start": BASE, "end": BASE + 30}]}
+    data = {"day_start": BASE, "day_end": BASE + 60}
+    def lookup(*_):
+        return (BASE + 10,)
+    view._populate_notification_markers(data, "account", camera, lookup, day_refresh_pending=False, allow_fetch=True)
+    if fast:
+        ready.set()
+    await view._wait_for_first_markers(data, "account", camera)
+    assert data["notification_refresh_pending"] is not fast
+    assert bool(camera["ai_detections"]) is fast
+    ready.set()
+    await view._notification_refresh_task
+    assert not view._notification_data("account", camera, lookup, BASE, BASE + 60)
+    assert [row["start"] for row in camera["ai_detections"]] == [BASE + 10]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_visited_history_survives_restart_without_requery_or_day_eviction(monkeypatch, tmp_path):
+    from custom_components.tuya_recordings import http
+
+    path = tmp_path / "history.json"
+
+    class DiskStore:
+        def __init__(self, *_args, **kwargs):
+            assert kwargs["private"] and kwargs["atomic_writes"]
+
+        async def async_load(self):
+            return json.loads(path.read_text()) if path.exists() else None
+
+        def async_delay_save(self, snapshot, _delay):
+            path.write_text(json.dumps(snapshot()))
+
+    class Hass:
+        async_create_task = staticmethod(asyncio.create_task)
+
+        async def async_add_executor_job(self, lookup, *args):
+            return lookup(*args)
+
+    monkeypatch.setattr(http, "Store", DiskStore)
+    monkeypatch.setattr(http.dt_util, "utcnow", lambda: datetime.fromtimestamp(BASE + 100 * 86400, timezone.utc))
+    view = http.TuyaRecordingsPanelDataView(Hass())
+    await view._load_notification_history()
+
+    def camera(start):
+        return {"dev_id": "a", "ai_detections": [], "recording_ranges": [{"start": start, "end": start + 60}]}
+
+    for day in range(65):
+        start = BASE + day * 86400
+        assert view._notification_data("account", camera(start), lambda _, start, end: (start + 10,), start, start + 60)
+        await view._notification_refresh_task
+    restarted = http.TuyaRecordingsPanelDataView(Hass())
+    await restarted._load_notification_history()
+    previous_day = camera(BASE)
+    assert not restarted._notification_data("account", previous_day, pytest.fail, BASE, BASE + 60)
+    assert restarted._notification_refresh_task is None
+    assert previous_day["ai_detections"][0]["start"] == BASE + 10
+
+
+@pytest.mark.asyncio
+async def test_home_assistant_store_round_trip_scopes_history_invalidation(tmp_path):
+    from homeassistant.core import HomeAssistant
+    from custom_components.tuya_recordings import http
+
+    hass = HomeAssistant(str(tmp_path))
+    first = http.TuyaRecordingsPanelDataView(hass)
+    await first._load_notification_history()
+    for account in ("keep", "remove"):
+        key = (account, "camera", BASE, BASE + 60)
+        first._notification_disk[key] = (None, (BASE + 10,))
+        first._notification_offsets[key] = 500
+    await first._notification_store.async_save(first._save_notification_history())
+    restarted = http.TuyaRecordingsPanelDataView(hass)
+    await restarted._load_notification_history()
+    assert len(restarted._notification_markers) == 2
+    assert restarted._notification_offsets[("keep", "camera", BASE, BASE + 60)] == 500
+    await restarted.async_clear_notification_history("remove")
+    reloaded = http.TuyaRecordingsPanelDataView(hass)
+    await reloaded._load_notification_history()
+    assert set(reloaded._notification_markers) == {("keep", "camera", BASE, BASE + 60)}
+
+
+@pytest.mark.asyncio
+async def test_notification_markers_survive_navigation_and_failed_revalidation():
+    from custom_components.tuya_recordings.http import TuyaRecordingsPanelDataView
+
+    class Hass:
+        async_create_task = staticmethod(asyncio.create_task)
+
+        async def async_add_executor_job(self, lookup, *args):
+            return lookup(*args)
+
+    def unavailable(*_):
+        raise ValueError("History request failed")
+
+    view = TuyaRecordingsPanelDataView(Hass())
+    key = ("account", "a", BASE, BASE + 60)
+    view._notification_markers[key] = (0, (BASE + 10,))
+    def camera(device):
+        return {"dev_id": device, "ai_detections": [], "recording_ranges": [{"start": BASE, "end": BASE + 30}]}
+
+    during_playback = camera("a")
+    assert not view._notification_data("account", during_playback, unavailable, BASE, BASE + 60, allow_fetch=False)
+    assert [row["start"] for row in during_playback["ai_detections"]] == [BASE + 10]
+    assert view._notification_refresh_task is None
+
+    other = camera("b")
+    assert view._notification_data("account", other, unavailable, BASE, BASE + 60)
+    assert view._notification_data("account", other, unavailable, BASE, BASE + 60, allow_fetch=False)
+    assert not view._notification_data("account", camera("a"), unavailable, BASE, BASE + 60, allow_fetch=False)
+    assert other["ai_detections"] == []
+    returned = camera("a")
+    assert view._notification_data("account", returned, unavailable, BASE, BASE + 60)
+    assert returned["ai_detections"][0]["start"] == BASE + 10
+    await view._notification_refresh_task
+    assert view._notification_data("account", returned, unavailable, BASE, BASE + 60)
+    await view._notification_refresh_task
+    returned = camera("a")
+    assert not view._notification_data("account", returned, lambda *_: (), BASE, BASE + 60)
+    assert [row["start"] for row in returned["ai_detections"]] == [BASE + 10]
+    other_account = camera("a")
+    assert view._notification_data("other-account", other_account, unavailable, BASE, BASE + 60)
+    assert other_account["ai_detections"] == []
+    await view._notification_refresh_task
+
+
+def test_full_notification_pages_report_partial_history_without_losing_positive_matches():
+    offsets = []
+
+    def reply(_method, _version, params, _options):
+        offsets.append(json.loads(params["json"])["offset"])
+        return {"datas": [{"msgSrcId": "a", "msgCode": "ipc_human", "time": BASE + 10}] * 100}
+
+    with pytest.raises(PersonHistoryIncomplete) as exc:
+        person_history(reply)("a", BASE, BASE + 60)
+    assert offsets == [0, 100, 200, 300, 400]
+    assert exc.value.timestamps == (BASE + 10,)
+    assert exc.value.next_offset == 500
+
+
+def test_person_history_continues_at_the_saved_offset():
+    offsets = []
+
+    def reply(_method, _version, params, _options):
+        offsets.append(json.loads(params["json"])["offset"])
+        return {"datas": [{"msgSrcId": "a", "msgCode": "ipc_human", "time": BASE + 20}]}
+
+    assert person_history(reply)("a", BASE, BASE + 60, 500) == (BASE + 20,)
+    assert offsets == [500]
 
 
 def test_compact_and_expanded_event_aliases_keep_exact_time_and_ids():
@@ -313,6 +488,26 @@ def test_full_mixed_camera_timeline_browser_uses_decoded_times(tmp_path, width):
                 page.wait_for_function("() => !panel.loading")
                 markers = page.locator('tuya-recordings-panel .person-detection-marker')
                 assert markers.count() == len(times)
+                for segment in page.locator('tuya-recordings-panel .recording-segment').all():
+                    declared, actual, expected = segment.evaluate("""segment => [
+                      parseFloat(segment.style.width),
+                      segment.getBoundingClientRect().width / segment.parentElement.getBoundingClientRect().width * 100,
+                      (Number(segment.dataset.end) - Number(segment.dataset.start)) * 100 / 86400,
+                    ]""")
+                    assert declared == pytest.approx(expected)
+                    assert actual == pytest.approx(expected, abs=0.001)
+                    mark_width, radius = segment.evaluate("""segment => {
+                      const mark = getComputedStyle(segment, '::before');
+                      return [parseFloat(mark.width), parseFloat(mark.borderTopLeftRadius)];
+                    }""")
+                    assert mark_width >= 6
+                    assert radius == 2
+                assert page.locator('tuya-recordings-panel .timeline-legend i').evaluate(
+                    "swatch => getComputedStyle(swatch).borderTopLeftRadius"
+                ) == "2px"
+                assert page.locator('tuya-recordings-panel .timeline-legend b').first.evaluate(
+                    "swatch => getComputedStyle(swatch).borderTopLeftRadius"
+                ) == "2px"
                 legend = page.locator('tuya-recordings-panel .timeline-legend').inner_text()
                 assert "Person detection" in legend
                 assert ("Camera event" in legend) == (name != "inline")
@@ -324,7 +519,7 @@ def test_full_mixed_camera_timeline_browser_uses_decoded_times(tmp_path, width):
                         const tick = marker.getBoundingClientRect();
                         const lane = marker.parentElement.getBoundingClientRect();
                         const recordings = marker.parentElement.previousElementSibling.getBoundingClientRect();
-                        return tick.height === 9 && tick.top >= lane.top && tick.bottom < recordings.top;
+                        return tick.height === 12 && tick.width === 5 && tick.top >= lane.top && tick.bottom < recordings.top;
                     }""")
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             player = page.locator('tuya-recordings-panel .timeline-player').bounding_box()
@@ -353,16 +548,35 @@ def test_full_mixed_camera_timeline_browser_uses_decoded_times(tmp_path, width):
                 panel.openTimelineRange = async (_, time) => personSeeks.push(time);
                 panel.timeline.setTime(base - 60);
             }""", BASE)
-            group = page.locator('tuya-recordings-panel .detection-lane [data-count]')
-            assert group.inner_text() == "30"
+            dots = page.locator('tuya-recordings-panel .detection-lane .person-detection-marker')
+            assert dots.count() == 30
+            assert dots.all_text_contents() == [""] * 30
+            first, second = dots.nth(0).bounding_box(), dots.nth(1).bounding_box()
+            assert first["width"] == 5 and first["height"] == 12
+            assert 0 <= second["x"] - first["x"] < first["width"]
             person_controls = page.get_by_role("group", name="Person detection", exact=True)
             zoom_controls = page.get_by_role("group", name="Timeline zoom", exact=True)
+            ruler = page.get_by_role("slider", name="Recording timeline").bounding_box()
+            assert person_controls.bounding_box()["y"] >= ruler["y"] + ruler["height"]
+            assert zoom_controls.bounding_box()["y"] >= ruler["y"] + ruler["height"]
+            if width > 900:
+                legend = page.locator('tuya-recordings-panel .timeline-legend').bounding_box()
+                clock = page.locator('tuya-recordings-panel #timeline-clock').bounding_box()
+                assert abs((legend["y"] + legend["height"] / 2) - (clock["y"] + clock["height"] / 2)) < 1
             assert person_controls.get_by_role("button").count() == 2
             assert zoom_controls.get_by_role("button").count() == 2
+            button_size = 44 if width <= 900 else 36
+            for controls in (person_controls, zoom_controls):
+                for button in controls.get_by_role("button").all():
+                    size = button.bounding_box()
+                    assert size["width"] == size["height"] == button_size
+                    border = button.evaluate("button => getComputedStyle(button).borderTopColor")
+                    assert border == ("rgb(221, 221, 221)" if width <= 900 else "rgba(0, 0, 0, 0)")
             assert person_controls.bounding_box()["x"] + person_controls.bounding_box()["width"] <= zoom_controls.bounding_box()["x"]
             for _ in range(6):
                 page.locator('tuya-recordings-panel #timeline-zoom-in').click()
-            assert group.count() > 1
+            assert dots.count() == 30
+            assert dots.nth(29).bounding_box()["x"] - dots.nth(0).bounding_box()["x"] > first["width"]
             for _ in range(6):
                 page.locator('tuya-recordings-panel #timeline-zoom-out').click()
             for control in ("next-person", "next-person", "previous-person"):

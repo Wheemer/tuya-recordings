@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -179,6 +179,126 @@ def test_failed_day_does_not_erase_known_recordings(tmp_path):
     with pytest.raises(RuntimeError, match="transport unavailable"):
         client.browse_recordings("camera", date(2026, 9, 21))
     assert client._camera_index_cache["cameras"][0]["clips"] == [known]
+
+
+def test_saved_completed_day_does_not_schedule_camera_query_after_restart(tmp_path):
+    backend = DayCatalogBackend([])
+    client = client_for_day(tmp_path, backend)
+    now = datetime.now(timezone.utc)
+    day = (now - timedelta(days=30)).date()
+    partial_day = day + timedelta(days=1)
+    client._store_cache({"cameras": [{"devId": "camera", "clips": [],
+        "catalogDays": {
+            day.isoformat(): (now - timedelta(days=20)).isoformat(),
+            partial_day.isoformat(): datetime.combine(partial_day, datetime.min.time(), tzinfo=timezone.utc).isoformat(),
+        }}]}, timedelta(minutes=5))
+    reopened = client_for_day(tmp_path, backend)
+    reopened.cached_camera_index()
+    assert not reopened.browse_refresh_due("camera", day)
+    assert reopened.browse_refresh_due("camera", day - timedelta(days=1))
+    assert reopened.browse_refresh_due("camera", partial_day)
+    assert backend.queries == []
+
+
+@pytest.mark.parametrize("known_day_backlog", [False, True])
+def test_background_backfill_uses_month_bitmaps_across_restart(tmp_path, monkeypatch, known_day_backlog):
+    from homeassistant.util import dt as dt_util
+
+    today = dt_util.now().date()
+    this_month = today.replace(day=1)
+    empty_month = (this_month - timedelta(days=1)).replace(day=1)
+    old_month = (empty_month - timedelta(days=1)).replace(day=1)
+    old_day = old_month + timedelta(days=4)
+    known_day = empty_month + timedelta(days=10)
+    calls = []
+
+    class MonthBackend(DayCatalogBackend):
+        def recording_days_for_month(self, dev_id, month, *, cancel_event):
+            assert not cancel_event.is_set()
+            calls.append(("month", month))
+            if month == old_month:
+                return [old_day]
+            return [known_day] if known_day_backlog and month == empty_month else []
+
+        def recordings_for_day(self, dev_id, config, auth, day):
+            calls.append(("day", day))
+            if day not in (old_day, known_day):
+                return []
+            from custom_components.tuya_recordings.http import _panel_day_bounds
+            start, _ = _panel_day_bounds(day)
+            return [{"start": start + 10, "end": start + 40, "date": day.isoformat()}]
+
+    backend = MonthBackend([])
+
+    def configured():
+        client = client_for_day(tmp_path, backend)
+        client.cached_camera_index()
+        monkeypatch.setattr(client, "_camera_devices", lambda: [{"id": "camera", "name": "Front", "online": True}])
+        return client
+
+    client = configured()
+    if known_day_backlog:
+        client._store_cache({"cameras": [{"devId": "camera", "online": True, "clips": [],
+            "recordingMonths": {empty_month.strftime("%Y-%m"): [known_day.isoformat()]}}]}, timedelta(days=1))
+    for _ in range(3):
+        before = len(calls)
+        client.refresh_background_catalog(1)
+        assert len(calls) == before + 1
+    assert calls == [("day", today), ("month", this_month),
+                     ("day", known_day) if known_day_backlog else ("month", empty_month)]
+    client = configured()
+    if known_day_backlog:
+        client.refresh_background_catalog(1)
+        assert calls[-1] == ("month", empty_month)
+    client.refresh_background_catalog(1)
+    index = client.refresh_background_catalog(1)
+    assert calls[-2:] == [("month", old_month), ("day", old_day)]
+    assert old_day.isoformat() in {clip["date"] for clip in index["cameras"][0]["clips"]}
+    assert index["cameras"][0]["recordingMonths"][empty_month.strftime("%Y-%m")] == (
+        [known_day.isoformat()] if known_day_backlog else []
+    )
+
+
+def test_background_pass_fills_missing_older_range_before_rechecking_cached_day(tmp_path, monkeypatch):
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.tuya_recordings.http import _panel_day_bounds
+
+    today = dt_util.now().date()
+    newer = today - timedelta(days=1)
+    older = today - timedelta(days=40)
+    start, _ = _panel_day_bounds(older)
+    recording = {"start": start + 10, "end": start + 40, "date": older.isoformat()}
+
+    class Backend(DayCatalogBackend):
+        def recording_days_for_month(self, *args, **kwargs):
+            pytest.fail("This pass should give the historical slot to a missing day")
+
+        def recordings_for_day(self, dev_id, config, auth, day):
+            self.queries.append(day)
+            return [recording] if day == older else []
+
+    backend = Backend([])
+    client = client_for_day(tmp_path, backend)
+    monkeypatch.setattr(client, "_camera_devices", lambda: [{"id": "camera", "online": True}])
+    cached_start, _ = _panel_day_bounds(newer)
+    checked = datetime.fromtimestamp(cached_start + 60, timezone.utc).isoformat()
+    client._store_cache({"cameras": [{
+        "devId": "camera",
+        "online": True,
+        "clips": [{"start": cached_start + 10, "end": cached_start + 40, "date": newer.isoformat()}],
+        "catalogDays": {newer.isoformat(): checked},
+        "recordingMonths": {newer.strftime("%Y-%m"): [newer.isoformat()],
+                            older.strftime("%Y-%m"): [older.isoformat()]},
+        "recordingMonthScans": {today.strftime("%Y-%m"): dt_util.now().isoformat()},
+    }]}, timedelta(days=1))
+
+    index = client.refresh_background_catalog(2)
+    assert backend.queries == [today, older]
+    camera = index["cameras"][0]
+    assert {clip["date"] for clip in camera["clips"]} == {newer.isoformat(), older.isoformat()}
+    assert older.isoformat() in camera["catalogDays"]
+    assert camera["catalogDays"][newer.isoformat()] == checked
 
 
 def test_month_bitmap_is_cached_without_querying_daily_clips(tmp_path):

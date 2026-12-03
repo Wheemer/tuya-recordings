@@ -2,20 +2,21 @@
 
 import json
 import threading
-from functools import lru_cache
-from time import monotonic
 
-from .native_gateway import NativeGatewayError
+
+class PersonHistoryIncomplete(ValueError):
+    def __init__(self, timestamps: tuple[int, ...], next_offset: int) -> None:
+        super().__init__("Person notification history exceeds the page limit")
+        self.timestamps = timestamps
+        self.next_offset = next_offset
 
 
 def person_history(call):
     lock = threading.Lock()
 
-    @lru_cache(maxsize=64)
-    def fetch(device, start, end, bucket):
-        del bucket
+    def fetch(device, start, end, first_offset):
         timestamps = set()
-        for offset in range(0, 500, 100):
+        for offset in range(first_offset, first_offset + 500, 100):
             body = dict(msgSrcId=device, startTime=start, endTime=end, msgType=4,
                         msgCodes=["ipc_human"], limit=100, offset=offset,
                         keepOrig=True, markAsRead=False)
@@ -24,7 +25,7 @@ def person_history(call):
             if isinstance(rows, str):
                 rows = json.loads(rows)
             if not isinstance(rows, list):
-                break
+                raise ValueError("Invalid person notification history")
             for row in rows:
                 if not isinstance(row, dict) or row.get("msgSrcId") != device or row.get("msgCode") != "ipc_human":
                     continue
@@ -33,13 +34,12 @@ def person_history(call):
                     timestamps.add(stamp)
             if len(rows) < 100:
                 break
+        else:
+            raise PersonHistoryIncomplete(tuple(sorted(timestamps)), first_offset + 500)
         return tuple(sorted(timestamps))
 
-    def query(device, start, end):
+    def query(device, start, end, offset=0):
         with lock:
-            try:
-                return fetch(device, start, end, int(monotonic() // 300))
-            except (NativeGatewayError, ValueError):
-                return ()
+            return fetch(device, start, end, offset)
 
     return query
