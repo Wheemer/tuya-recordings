@@ -1,5 +1,13 @@
 # Changelog
 
+## Tuya Recordings v0.4.16 (2026-12-03)
+
+- Scrub across midnight on one continuous timeline. Keep the selected camera, date, zoom, and playback position on reload, and restore whether playback was playing or paused.
+- Improve person marker visibility and navigation. Load person history on demand and reuse it for dates already opened.
+- Discover older SD recording days in the background within the existing camera query budget, prioritizing missing day scans over rechecks.
+- Handle rejected seeks and interrupted camera connections without leaving playback stuck waiting.
+- Use a video camera icon in the Home Assistant sidebar.
+
 ## Tuya Recordings v0.4.15 (2026-12-01)
 
 - Ship correctly sized Home Assistant logos and keep forum artwork outside the integration's brand directory.
