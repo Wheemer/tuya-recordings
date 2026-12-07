@@ -69,7 +69,7 @@ def test_decode_error_reports_immutable_pre_decoder_headers(monkeypatch, tmp_pat
 
     monkeypatch.setattr(cache.av, "CodecContext", SimpleNamespace(create=lambda *args: Decoder()))
     video = SimpleNamespace(streams=SimpleNamespace(video=[SimpleNamespace(
-        codec_context=SimpleNamespace(has_b_frames=True, extradata=b""))]))
+        codec_context=SimpleNamespace(name="h264", has_b_frames=True, extradata=b""))]))
     with pytest.raises(ValueError, match="picture decode failed") as error:
         cache._reordered_video_timing(video, path, Fraction(1))
     message = str(error.value)

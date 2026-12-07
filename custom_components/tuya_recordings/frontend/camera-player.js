@@ -420,12 +420,12 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     const signal = streamController?.signal;
     if (!signal) throw new Error('Camera stream was not initialized');
     const MediaSourceType = window.MediaSource || window.ManagedMediaSource;
-    const mime = [
+    const avcMime = () => [
       'video/mp4; codecs="avc1.64001f"',
       'video/mp4; codecs="avc1.4d401f"',
       'video/mp4; codecs="avc1.42e01e"',
     ].find(candidate => MediaSourceType.isTypeSupported(candidate));
-    if (!mime) throw new Error('H.264 Media Source playback is unavailable');
+    if (!MediaSourceType) throw new Error('Media Source playback is unavailable');
     await audioReady;
 
     let mediaSource = null;
@@ -447,10 +447,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     const resetAudioTimeline = () => {
       clearScheduledAudio();
     };
-    const createMediaPipeline = async () => {
-      clearAac();
-      aacSourceBuffer = null;
-      aacMediaSource = null;
+    const createMediaPipeline = async (mime) => {
       if (frameConfirmationTimer !== null) clearTimeout(frameConfirmationTimer);
       frameConfirmationTimer = null;
       frameConfirmationTimerEpoch = -1;
@@ -477,8 +474,6 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       if (previousUrl) URL.revokeObjectURL(previousUrl);
       return epoch;
     };
-    if (!await createMediaPipeline()) return;
-
     const reader = response.body.getReader();
     let bytes = new Uint8Array();
     let magicRead = false;
@@ -556,7 +551,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     };
     while (true) {
       while ((audioContext && audioNextTime - audioContext.currentTime > 5)
-        || (sourceBuffer.buffered.length && sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1) - video.currentTime > 30)) {
+        || (sourceBuffer?.buffered.length && sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1) - video.currentTime > 30)) {
         if (signal.aborted) throw new DOMException('Playback cancelled', 'AbortError');
         await new Promise(resolve => setTimeout(resolve, 25));
       }
@@ -599,12 +594,15 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           audioTimestampScaleHint = null;
           videoTimestampScaleHint = null;
           resetAudioTimeline();
-          activeMediaEpoch = await createMediaPipeline();
-          if (!activeMediaEpoch) return;
+          activeMediaEpoch = 0;
+          sourceBuffer = null;
+          mediaSource = null;
+          clearAac();
+          aacSourceBuffer = null;
+          aacMediaSource = null;
           debug('stream-reset');
         }
         if (continuous) offset = segmentPosition - clip.start;
-        if (!activeMediaEpoch) activeMediaEpoch = mediaEpoch;
         magicRead = true;
         debug('stream-header', { generation, position: segmentPosition });
       }
@@ -627,6 +625,12 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
         bytes = bytes.subarray(13 + size);
         if (discardSegment) continue;
         if (kind === 1) {
+          if (!sourceBuffer) {
+            const mime = avcMime();
+            if (!mime) throw new Error('H.264 Media Source playback is unavailable');
+            activeMediaEpoch = await createMediaPipeline(mime);
+            if (!activeMediaEpoch) return;
+          }
           if (firstVideoTimestamp === null) firstVideoTimestamp = timestamp;
           if (video.currentTime > 60 && sourceBuffer.buffered.length && sourceBuffer.buffered.start(0) < video.currentTime - 60) {
             const removed = once(sourceBuffer, 'updateend', signal);
@@ -720,6 +724,17 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
             cameraClockMappings.shift();
           }
           if (cameraClockMappings.length > 256) throw new Error('Camera recording clock exceeded its buffer limit');
+        } else if (kind === 10) {
+          const codec = new TextDecoder().decode(payload);
+          if (sourceBuffer || !/^hvc1\.[ABC]?\d{1,2}\.[0-9A-F]{1,8}\.[LH]\d{1,3}(\.[0-9A-F]{2}){0,6}$/.test(codec)) {
+            throw new Error('Camera video codec metadata is invalid');
+          }
+          const mime = `video/mp4; codecs="${codec}"`;
+          if (!MediaSourceType.isTypeSupported(mime)) {
+            throw new Error('This browser cannot play this HEVC (H.265) recording');
+          }
+          activeMediaEpoch = await createMediaPipeline(mime);
+          if (!activeMediaEpoch) return;
         } else if (kind === 3) {
           streamComplete = true;
           debug('stream-complete', {
@@ -728,7 +743,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
             currentTime: Math.round(video.currentTime * 100) / 100,
             readyState: video.readyState,
           });
-          if (mediaSource.readyState === 'open' && !sourceBuffer.updating) {
+          if (mediaSource?.readyState === 'open' && !sourceBuffer.updating) {
             mediaSource.endOfStream();
           }
           if (aacMediaSource?.readyState === 'open' && !aacSourceBuffer.updating) {
@@ -845,6 +860,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
   });
   debug('controls-ready', {enhanced: Boolean(player.supported?.ui)});
   const controller = new AbortController();
+  attachVideoZoom(video, controller.signal);
   const on = (target, event, callback, settings) =>
     target.addEventListener(event, callback, { ...settings, signal: controller.signal });
   on(video, 'loadedmetadata', () => debug('metadata', {
@@ -1019,6 +1035,86 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     void resume(Math.max(0, Number(time) || 0), null, continuous);
   };
   return dispose;
+}
+
+function attachVideoZoom(video, signal) {
+  const surface = video.closest('.plyr__video-wrapper');
+  if (!surface) return;
+  const pointers = new Map();
+  let scale = 1;
+  let x = 0;
+  let y = 0;
+  let moved = false;
+  const oldTouchAction = surface.style.touchAction;
+  surface.style.touchAction = 'none';
+  const on = (type, handler, settings) => surface.addEventListener(type, handler, { ...settings, signal });
+  const paint = () => {
+    const bounds = surface.getBoundingClientRect();
+    const clamp = (value, size) => Math.max(-size * (scale - 1) / 2, Math.min(size * (scale - 1) / 2, value));
+    x = clamp(x, bounds.width);
+    y = clamp(y, bounds.height);
+    video.style.transform = scale === 1 ? '' : `translate(${x}px, ${y}px) scale(${scale})`;
+    surface.style.cursor = scale === 1 ? '' : pointers.size ? 'grabbing' : 'grab';
+  };
+  const zoom = (next, clientX, clientY) => {
+    const bounds = surface.getBoundingClientRect();
+    const ratio = next / scale;
+    const px = clientX - bounds.left - bounds.width / 2;
+    const py = clientY - bounds.top - bounds.height / 2;
+    x = px + (x - px) * ratio;
+    y = py + (y - py) * ratio;
+    scale = next;
+    paint();
+  };
+  const limit = value => Math.min(4, Math.max(1, value));
+  on('wheel', event => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    zoom(limit(scale * Math.exp(-event.deltaY * 0.005)), event.clientX, event.clientY);
+  }, { passive: false });
+  on('pointerdown', event => {
+    if (event.button !== 0) return;
+    if (!pointers.size) moved = false;
+    if (scale === 1 && event.pointerType === 'mouse') return;
+    pointers.set(event.pointerId, [event.clientX, event.clientY]);
+    if (scale > 1 || pointers.size > 1) {
+      try { surface.setPointerCapture(event.pointerId); } catch (_error) {}
+    }
+    paint();
+  });
+  on('pointermove', event => {
+    const previous = pointers.get(event.pointerId);
+    if (!previous) return;
+    const point = [event.clientX, event.clientY];
+    const other = [...pointers].find(([id]) => id !== event.pointerId)?.[1];
+    if (other) {
+      const before = Math.hypot(previous[0] - other[0], previous[1] - other[1]);
+      const after = Math.hypot(point[0] - other[0], point[1] - other[1]);
+      if (before > 0 && after > 0) zoom(limit(scale * after / before), (point[0] + other[0]) / 2, (point[1] + other[1]) / 2);
+      moved = true;
+    } else if (scale > 1) {
+      x += point[0] - previous[0];
+      y += point[1] - previous[1];
+      moved = moved || point[0] !== previous[0] || point[1] !== previous[1];
+    }
+    pointers.set(event.pointerId, point);
+    paint();
+  });
+  const end = event => {
+    if (pointers.delete(event.pointerId)) paint();
+  };
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) on(event, end);
+  on('click', event => {
+    if (!moved) return;
+    moved = false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, { capture: true });
+  signal.addEventListener('abort', () => {
+    surface.style.touchAction = oldTouchAction;
+    surface.style.cursor = '';
+    video.style.transform = '';
+  }, { once: true });
 }
 
 function inferTimestampScale(items, sampleRate, channels) {

@@ -15,6 +15,7 @@ NATIVE_CODEC_G711U = 133
 NATIVE_CODEC_G711A = 132
 NATIVE_CODEC_PCM_S16LE = 0xFFFE
 FFMPEG_CODEC_H264 = 27
+FFMPEG_CODEC_HEVC = 173
 FFMPEG_CODEC_AAC = 86018
 
 
@@ -60,15 +61,16 @@ def playback_stream_frame(frame: NativePlaybackStreamFrame) -> NativePlaybackFra
         )
     else:
         codec_id = frame.codec_info.codec if frame.codec_info is not None else frame.frame_type
-        if codec_id not in {NATIVE_CODEC_H264, FFMPEG_CODEC_H264} and not _is_annex_b(frame.payload):
+        hevc = frame.video_codec == "hevc" or codec_id == FFMPEG_CODEC_HEVC
+        if not hevc and codec_id not in {NATIVE_CODEC_H264, FFMPEG_CODEC_H264} and not _is_annex_b(frame.payload):
             raise NativeRelayMediaError(
                 f"Native video codec {codec_id} is not H.264"
             )
         info = NativeMediaCodecFrameInfo(
             av_channel=0,
             frame_no=frame.field_28,
-            codec_id=NATIVE_CODEC_H264,
-            is_key_frame=_has_h264_idr(frame.payload),
+            codec_id=FFMPEG_CODEC_HEVC if hevc else NATIVE_CODEC_H264,
+            is_key_frame=_has_random_access(frame.payload, hevc=hevc),
             timestamp=_timestamp(frame),
             frame_info=frame.codec_info.raw if frame.codec_info is not None else b"",
         )
@@ -95,7 +97,7 @@ def _is_annex_b(payload: bytes) -> bool:
     return payload.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))
 
 
-def _has_h264_idr(payload: bytes) -> bool:
+def _has_random_access(payload: bytes, *, hevc: bool) -> bool:
     offset = 0
     while offset < len(payload) - 4:
         if payload[offset : offset + 3] == b"\x00\x00\x01":
@@ -105,7 +107,10 @@ def _has_h264_idr(payload: bytes) -> bool:
         else:
             offset += 1
             continue
-        if nal < len(payload) and payload[nal] & 0x1F == 5:
-            return True
+        if nal < len(payload):
+            if hevc and nal + 1 < len(payload) and 16 <= (payload[nal] >> 1) & 0x3F <= 21:
+                return True
+            if not hevc and payload[nal] & 0x1F == 5:
+                return True
         offset = nal + 1
     return False

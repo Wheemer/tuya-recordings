@@ -18,7 +18,7 @@ from .native_frames import (
     NativePlaybackFrameType,
     validate_playback_frame_event,
 )
-from .native_mux import NativePlaybackBrowserStreamMuxer, NativePlaybackMuxer
+from .native_mux import NativePlaybackBrowserStreamMuxer, NativePlaybackMuxer, _codec_name
 from .native_session import NativeMediaFormat, NativePlaybackRequest
 from .native_thumbnail import NativePlaybackThumbnailExtractor
 
@@ -61,9 +61,11 @@ class NativePlaybackSessionRunner:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.unlink(missing_ok=True)
         with self.muxer_factory(output_path) as muxer:
+            if isinstance(muxer, NativePlaybackMuxer):
+                muxer.require_audio = False
             audit = NativePlaybackEventAudit(muxer.handle_event)
             self._start_playback(request, audit.handle_event)
-            audit.require_audio_video()
+            audit.require_audio_video(allow_completed_video_only=True)
         if not looks_like_mp4(output_path):
             raise NativePlaybackError("APK-native playback did not create a media file")
 
@@ -151,22 +153,24 @@ class NativePlaybackEventAudit:
             self.finished = True
         elif frame_type == NativePlaybackFrameType.MEDIA_CODEC:
             codec = _codec_name(payload.get("info") or {})
-            if codec in {"h264", "avc"}:
+            if codec in {"h264", "avc", "hevc"}:
                 self.video_packets += 1
             elif codec in {
                 "aac",
                 "mpeg4-generic",
                 "g711u",
                 "pcmu",
+                "g711a",
+                "pcma",
                 "pcm_s16le",
             }:
                 self.audio_packets += 1
         self._forward(event)
 
-    def require_audio_video(self) -> None:
+    def require_audio_video(self, *, allow_completed_video_only: bool = False) -> None:
         if self.video_packets <= 0:
             raise NativePlaybackError("APK-native playback emitted no raw video packets")
-        if self.audio_packets <= 0:
+        if self.audio_packets <= 0 and not (allow_completed_video_only and self.finished):
             raise NativePlaybackError("APK-native playback emitted no raw audio packets")
 
 
@@ -195,18 +199,3 @@ def looks_like_mp4(path: Path) -> bool:
     except OSError:
         return False
     return header[4:8] == b"ftyp"
-
-
-def _codec_name(info: dict[str, Any]) -> str:
-    codec = info.get("codecName") or info.get("codec") or info.get("codecId")
-    if isinstance(codec, str):
-        return codec.lower()
-    if codec in {1, 2, 27, 28}:
-        return "h264"
-    if codec in {4, 86018, 86019, 10}:
-        return "aac"
-    if codec == 133:
-        return "g711u"
-    if codec == 0xFFFE:
-        return "pcm_s16le"
-    return ""

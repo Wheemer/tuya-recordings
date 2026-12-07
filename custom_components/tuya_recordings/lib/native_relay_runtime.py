@@ -1455,7 +1455,9 @@ class NativeRelayRuntimeSession:
             raise NativeRelayRuntimeError(
                 f"Native playback media decryption failed: {err}"
             ) from err
-        if trace and not frame.is_audio and _LOGGER.isEnabledFor(logging.DEBUG):
+        if (trace and not frame.is_audio and frame.video_codec != "hevc"
+                and (frame.codec_info is None or frame.codec_info.codec != 173)
+                and _LOGGER.isEnabledFor(logging.DEBUG)):
             from .native_mux import h264_packet_diagnostics
             _LOGGER.debug("Native H264 trace schema=2 stage=frame_conversion dev=%s frame=%s frame_type=%s timestamp=%s/%s codec_info=%s codec_flag=%s encrypted=%s wire=%s clear=%s",
                           trace_device or "unknown", frame.field_28, frame.frame_type,
@@ -1581,10 +1583,10 @@ class NativeRelayRuntimeSession:
                     playback.receive_frame(), timeout=min(timeout, remaining)
                 )
             except NativePlaybackCompleted as err:
-                if saw_audio and saw_video:
+                if saw_video:
                     return
                 raise NativeRelayRuntimeError(
-                    "Camera completed SD playback before delivering both video and audio "
+                    "Camera completed SD playback before delivering video "
                     f"(video={saw_video}, audio={saw_audio}; {playback.transport_diagnostics})"
                 ) from err
             except TimeoutError as err:

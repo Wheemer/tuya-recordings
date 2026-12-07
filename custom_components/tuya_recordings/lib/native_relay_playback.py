@@ -60,6 +60,7 @@ from .native_session import NativeCameraSessionConfig, NativeTokenRoute, native_
 from .native_command_signaling import NativeCommandSignaling
 from .native_simple_rtp import (
     NativeH264RtpDepacketizer,
+    NativeHevcRtpDepacketizer,
     NativeSimpleMediaParser,
     NativeSimpleRtpError,
     parse_rtp_packet,
@@ -103,6 +104,7 @@ _MEDIA_QUEUE_LIMIT = 256
 _VIDEO_CONVERSATION = 1
 _AUDIO_CONVERSATION = 2
 _VIDEO_RTP_PAYLOAD_TYPE = 96
+_HEVC_RTP_PAYLOAD_TYPE = 95
 _DISCONNECT_GRACE_SECONDS = 0.3
 _CLOSE_STEP_TIMEOUT_SECONDS = 2.0
 _HTTP_TOKEN_TIMEOUT_SECONDS = 15.0
@@ -272,6 +274,7 @@ class NativeRelayPlaybackSession:
         self._rtp_codec_info: dict[int, int] = {}
         self._media_stream_packets: dict[int, int] = {}
         self._h264 = NativeH264RtpDepacketizer()
+        self._hevc = NativeHevcRtpDepacketizer()
         self._video_frame_number = 0
         self._audio_frame_number = 0
         self._rtp_header_trace_count = 0
@@ -1690,6 +1693,7 @@ class NativeRelayPlaybackSession:
         self._media_stream_packets.clear()
         self._raw_media_samples.clear()
         self._h264 = NativeH264RtpDepacketizer()
+        self._hevc = NativeHevcRtpDepacketizer()
         self._video_frame_number = 0
         self._audio_frame_number = 0
 
@@ -2098,9 +2102,10 @@ class NativeRelayPlaybackSession:
             except NativeSimpleRtpError:
                 self._count_media_drop("rtp_header")
                 continue
-            unit_type = rtp.payload[0] & 0x1F if rtp.payload else -1
+            hevc = conversation == _VIDEO_CONVERSATION and rtp.payload_type == _HEVC_RTP_PAYLOAD_TYPE
+            unit_type = ((rtp.payload[0] >> 1) & 0x3F if hevc else rtp.payload[0] & 0x1F) if rtp.payload else -1
             boundary = (unit_type != 28 or len(rtp.payload) > 1 and bool(rtp.payload[1] & 0xc0))
-            if (conversation == _VIDEO_CONVERSATION and rtp.payload and boundary
+            if (conversation == _VIDEO_CONVERSATION and not hevc and rtp.payload and boundary
                     and self._rtp_header_trace_count < 16 and _LOGGER.isEnabledFor(logging.DEBUG)):
                 _LOGGER.debug("Native H264 trace schema=3 stage=rtp_payload route=sdk_fixed_12 payload_offset=12 dev=%s payload_type=%s sequence=%s timestamp=%s camera_timestamp=%s rtp_header=0x%02x nal_header=0x%02x type=%s forbidden=%s ref_idc=%s fu_header=%s payload_bytes=%s codec_info_bytes=%s",
                               self._native_config.dev_id, rtp.payload_type, rtp.sequence, rtp.timestamp, packet.camera_timestamp,
@@ -2158,20 +2163,21 @@ class NativeRelayPlaybackSession:
                 continue
             if (
                 conversation != _VIDEO_CONVERSATION
-                or rtp.payload_type != _VIDEO_RTP_PAYLOAD_TYPE
+                or rtp.payload_type not in {_VIDEO_RTP_PAYLOAD_TYPE, _HEVC_RTP_PAYLOAD_TYPE}
             ):
                 self._count_media_drop(f"unsupported_ch{conversation}_pt{rtp.payload_type}")
                 continue
+            depacketizer = self._hevc if hevc else self._h264
             try:
-                access_units = self._h264.push(
+                access_units = depacketizer.push(
                     rtp, presentation_timestamp=packet.camera_timestamp or rtp.timestamp,
                     timestamp_scale=1000 if packet.camera_timestamp else 90000,
                 )
             except NativeSimpleRtpError:
-                self._count_media_drop("h264_depacketize")
+                self._count_media_drop("hevc_depacketize" if hevc else "h264_depacketize")
                 continue
             for access_unit, timestamp, scale in zip(
-                access_units, self._h264.completed_timestamps, self._h264.completed_timestamp_scales, strict=True,
+                access_units, depacketizer.completed_timestamps, depacketizer.completed_timestamp_scales, strict=True,
             ):
                 self._video_frame_number += 1
                 self._put_nowait(
@@ -2189,6 +2195,7 @@ class NativeRelayPlaybackSession:
                         codec_info=None,
                         payload=access_unit,
                         timestamp_scale=scale,
+                        video_codec="hevc" if hevc else None,
                     ),
                     "media",
                 )

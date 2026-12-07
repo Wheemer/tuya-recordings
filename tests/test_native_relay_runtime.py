@@ -100,13 +100,14 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
     assert playback.stop_count == 1
 
 
-def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_path, monkeypatch, with_audio):
     import subprocess
     from types import SimpleNamespace
     import av
     from custom_components.tuya_recordings import client as module
     from custom_components.tuya_recordings.lib.commands import CameraCommandQueue
-    from custom_components.tuya_recordings.lib.native_mux import NativePlaybackMuxer
+    from custom_components.tuya_recordings.lib.native_playback import NativePlaybackSessionRunner
     from custom_components.tuya_recordings.lib.native_relay_playback import NativePlaybackCompleted
 
     raw = tmp_path / "source.h264"
@@ -142,8 +143,9 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
                     timestamp = base * 1000 + index * 200
                     self.frames.put_nowait(packet(video, 1, timestamp))
                     audio = bytes([base & 0xFF, 0, 0xAA, 0x2A]) * 200
-                    self.frames.put_nowait(packet(audio, 3, timestamp))
-                    self.frames.put_nowait(packet(audio, 3, timestamp))
+                    if with_audio:
+                        self.frames.put_nowait(packet(audio, 3, timestamp))
+                        self.frames.put_nowait(packet(audio, 3, timestamp))
 
         async def receive_frame(self):
             if self.frames.empty():
@@ -158,10 +160,11 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
     playback = Download()
     runtime = NativeRelayRuntimeSession(camera_config(), app_session=APP_SESSION)
 
+    def start_playback(request, event_handler):
+        asyncio.run(runtime._stream_connected(playback, request, event_handler))
+
     def receive(_dev, _config, _auth, start, end, output, **kwargs):
-        with NativePlaybackMuxer(output) as muxer:
-            asyncio.run(runtime._stream_connected(playback, NativePlaybackRequest(start=start, end=end),
-                                                  muxer.handle_event))
+        NativePlaybackSessionRunner(start_playback).receive_clip(start, end, output)
 
     monkeypatch.setattr(module, "CAMERA_COMMANDS", CameraCommandQueue())
     monkeypatch.setattr(module, "MEDIA_SYNC_INTER_ATTEMPT_DELAY", 0)
@@ -184,13 +187,14 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
                 [0, 0.2, 0.4, 0.6, 0.8], abs=0.001,
             )
         with av.open(str(output)) as saved:
-            assert sum(frame.samples for frame in saved.decode(audio=0)) == 8000
-        with av.open(str(output)) as saved:
             assert saved.streams.video[0].codec_context.name == "h264"
-            assert saved.streams.audio[0].codec_context.name == "pcm_mulaw"
-            assert b"".join(bytes(packet) for packet in saved.demux(audio=0) if packet.size) == (
-                bytes([start & 0xFF, 0, 0xAA, 0x2A]) * 400 * 5
-            )
+            if with_audio:
+                assert saved.streams.audio[0].codec_context.name == "pcm_mulaw"
+                assert b"".join(bytes(packet) for packet in saved.demux(audio=0) if packet.size) == (
+                    bytes([start & 0xFF, 0, 0xAA, 0x2A]) * 400 * 5
+                )
+            else:
+                assert not saved.streams.audio
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -220,7 +224,7 @@ def test_fresh_catalog_start_and_camera_completion(empty, interactive):
     operation = (runtime._interactive_connected(playback, request, events.append, queue.Queue())
                  if interactive else runtime._stream_connected(playback, request, events.append))
     if empty:
-        with pytest.raises(NativeRelayRuntimeError, match="completed SD playback before delivering both"):
+        with pytest.raises(NativeRelayRuntimeError, match="completed SD playback before delivering"):
             asyncio.run(asyncio.wait_for(operation, 1))
         assert not any(event["payload"]["type"] == "finished" for event in events)
     else:

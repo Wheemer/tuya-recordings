@@ -158,9 +158,9 @@ def test_panel_uses_inline_native_player_and_always_renders_pause_control():
     assert "lastPlaybackProgress <= progressAtWait" in player
     assert "}, 1500);" in player
     assert "Pausing here makes a successful timeline seek stop" in player
-    assert "const createMediaPipeline = async () =>" in player
+    assert "const createMediaPipeline = async (mime) =>" in player
     assert "A SourceBuffer reset leaves Chromium's decode clock alive" in player
-    assert "if (!await createMediaPipeline()) return;" in player
+    assert "activeMediaEpoch = await createMediaPipeline(mime);" in player
     assert "debug('video-confirmed'" in player
     assert "const confirmVideoPlayback = (epoch = activeMediaEpoch) =>" in player
     assert "video.requestVideoFrameCallback(finish);" in player

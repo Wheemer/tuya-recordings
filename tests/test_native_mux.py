@@ -1,3 +1,7 @@
+import io
+import subprocess
+
+import av
 import pytest
 
 from custom_components.tuya_recordings.lib.native_frames import (
@@ -42,6 +46,108 @@ def media_info(codec_name, codec_id, *, frame_no=1, key_frame=False, sample_rate
     if channels is not None:
         info["channels"] = channels
     return info
+
+
+@pytest.mark.parametrize("audio_codec, codec_id, stream_codec", [
+    ("g711u", 133, "pcm_mulaw"), ("g711a", 132, "pcm_alaw"),
+])
+def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec):
+    from custom_components.tuya_recordings.lib.native_mux import (
+        BROWSER_STREAM_VIDEO_CODEC,
+        BROWSER_STREAM_AUDIO_G711U,
+        BROWSER_STREAM_AUDIO_G711A,
+        _h264_nals,
+    )
+    from custom_components.tuya_recordings.lib.native_thumbnail import (
+        NativePlaybackThumbnailExtractor,
+        NativeThumbnailReady,
+    )
+
+    from custom_components.tuya_recordings.lib.native_playback import NativePlaybackEventAudit
+
+    command = [
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=160x96:rate=10",
+        "-frames:v", "5", "-c:v", "libx265", "-threads", "1",
+        "-x265-params", "pools=none:frame-threads=1:bframes=0:repeat-headers=1:log-level=error",
+        "-f", "hevc", "pipe:1",
+    ]
+    raw = subprocess.run(command, capture_output=True, check=True, timeout=15).stdout
+    with av.open(io.BytesIO(raw), format="hevc") as source:
+        packets = [bytes(packet) for packet in source.demux(video=0) if packet.size]
+    assert len(packets) == 5
+    chunks = []
+    timeline_chunks = []
+    timeline_events = []
+    path = tmp_path / "clip.mp4"
+    thumbnail = tmp_path / "clip.jpg"
+    with (NativePlaybackMuxer(path) as cached,
+          NativePlaybackBrowserStreamMuxer(chunks.append) as browser,
+          NativePlaybackThumbnailExtractor(thumbnail) as thumb):
+        audit = NativePlaybackEventAudit(cached.handle_event)
+        browser.handle_event(event(NativePlaybackFrameType.STARTED))
+        for index, packet in enumerate(packets):
+            if index == 0:
+                units = _h264_nals(packet)
+                headers = b"".join(b"\x00\x00\x00\x01" + nal for nal in units
+                                   if (nal[0] >> 1) & 63 in {32, 33, 34})
+                packet = b"".join(b"\x00\x00\x00\x01" + nal for nal in units
+                                  if (nal[0] >> 1) & 63 not in {32, 33, 34})
+                config_event = event(NativePlaybackFrameType.MEDIA_CODEC, headers, {
+                    **media_info("hevc", 173), "timestamp": 0, "timestampScale": 1000,
+                })
+                assert browser.handle_event(config_event) is False
+                audit.handle_event(config_event)
+                thumb.handle_event(config_event)
+                timeline_events.append(config_event)
+            video = event(NativePlaybackFrameType.MEDIA_CODEC, packet, {
+                **media_info("", 173, frame_no=index, key_frame=index == 0),
+                "timestamp": index * 100, "timestampScale": 1000,
+            })
+            audio = event(NativePlaybackFrameType.MEDIA_CODEC, b"\xff\x99\x19\x7f" * 200, {
+                **media_info(audio_codec, codec_id, frame_no=index, sample_rate=8000, channels=1),
+                "timestamp": index * 100, "timestampScale": 1000,
+            })
+            for muxer in (audit, browser):
+                muxer.handle_event(video)
+                muxer.handle_event(audio)
+            timeline_events.extend((video, audio))
+            if not thumb.ready:
+                with pytest.raises(NativeThumbnailReady):
+                    thumb.handle_event(video)
+            if index == 1:
+                assert browser.handle_event(config_event) is False
+                audit.handle_event(config_event)
+        assert thumb.ready
+        audit.require_audio_video()
+    assert thumbnail.read_bytes().startswith(b"\xff\xd8")
+    with av.open(path) as output:
+        assert output.streams.video[0].codec_context.name == "hevc"
+        assert output.streams.audio[0].codec_context.name == stream_codec
+        assert len(list(output.decode(video=0))) == 5
+    with av.open(path) as output:
+        assert any(any(bytes(plane)) for frame in output.decode(audio=0) for plane in frame.planes)
+    records = [(chunk[0], chunk[13:]) for chunk in chunks if len(chunk) >= 13]
+    assert next(data for kind, data in records if kind == BROWSER_STREAM_VIDEO_CODEC).startswith(b"hvc1.1.")
+    audio_record = BROWSER_STREAM_AUDIO_G711A if codec_id == 132 else BROWSER_STREAM_AUDIO_G711U
+    assert any(kind == audio_record for kind, _ in records)
+    assert records.index(next(item for item in records if item[0] == BROWSER_STREAM_VIDEO_CODEC)) < (
+        records.index(next(item for item in records if item[0] == BROWSER_STREAM_VIDEO))
+    )
+    fmp4 = b"".join(data for kind, data in records if kind == BROWSER_STREAM_VIDEO)
+    with av.open(io.BytesIO(fmp4)) as output:
+        assert output.streams.video[0].codec_context.codec_tag == "hvc1"
+        assert len(list(output.decode(video=0))) == 5
+
+    with NativePlaybackInteractiveBrowserMuxer(timeline_chunks.append) as timeline:
+        for generation, position in ((1, 100), (2, 300), (3, 200)):
+            timeline.handle_event(event(NativePlaybackFrameType.STARTED, info={
+                "generation": generation, "position": position,
+            }))
+            for media in timeline_events:
+                timeline.handle_event(media)
+    headers = [chunk for chunk in timeline_chunks if chunk.startswith(BROWSER_STREAM_MAGIC)]
+    assert headers == [browser_stream_header(1, 100), browser_stream_header(2, 300), browser_stream_header(3, 200)]
+    assert sum(chunk[0] == BROWSER_STREAM_VIDEO_CODEC for chunk in timeline_chunks) == 3
 
 
 def test_native_muxer_remuxes_raw_video_and_audio_packets(tmp_path, monkeypatch):
