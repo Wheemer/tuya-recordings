@@ -232,6 +232,58 @@ class TimestampedAacMuxer(TimestampedVideoMuxer):
         super().push(payload[header_size:], timestamp, scale, keyframe)
 
 
+def opus_duration(payload: bytes) -> Fraction:
+    if not payload:
+        raise ValueError("Native Opus packet is empty")
+    config, count_code = payload[0] >> 3, payload[0] & 3
+    if config < 12:
+        samples = (480, 960, 1920, 2880)[config & 3]
+    elif config < 16:
+        samples = (480, 960)[config & 1]
+    else:
+        samples = (120, 240, 480, 960)[config & 3]
+    count = (payload[1] & 63 if len(payload) > 1 else 0) if count_code == 3 else (1 if count_code == 0 else 2)
+    if not 0 < samples * count <= 5760:
+        raise ValueError("Native Opus packet has invalid duration")
+    return Fraction(samples * count, 48000)
+
+
+def _add_opus_stream(target, channels):
+    stream = target.add_stream("opus", rate=48000)
+    stream.codec_context.layout = "mono" if channels == 1 else "stereo"
+    stream.codec_context.extradata = struct.pack("<8sBBHIhB", b"OpusHead", 1, channels, 0, 48000, 0, 0)
+    return stream
+
+
+class TimestampedOpusMuxer(TimestampedVideoMuxer):
+    """Copy Opus packets into a separate browser audio track."""
+
+    def __init__(self, channels, callback):
+        self.origin = self.pending = self.pending_pts = None
+        self.interval = 20000
+        self.writer = _ChunkWriter(callback)
+        self.target = av.open(self.writer, "w", format="mp4", buffer_size=1024,
+            options={"movflags": "frag_every_frame+empty_moov+default_base_moof", "flush_packets": "1"})
+        try:
+            self.stream = _add_opus_stream(self.target, channels)
+        except BaseException:
+            self.close(flush=False)
+            raise
+
+    def close(self, *, flush=True):
+        target, self.target = self.target, None
+        try:
+            if target is not None:
+                try:
+                    if flush and self.pending is not None:
+                        self.pending.duration = round(opus_duration(bytes(self.pending)) * 1_000_000)
+                        target.mux(self.pending)
+                finally:
+                    target.close()
+        finally:
+            self.writer.enabled = False
+
+
 def _aac_packet_config(payload):
     if len(payload) < 7 or payload[0] != 0xff or payload[1] & 0xf6 != 0xf0:
         raise ValueError("Native AAC transport header is invalid")
@@ -310,7 +362,7 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
         video_timing = _reordered_video_timing(video, packet_path, origin)
         video_index = 0
         audio = None
-        if audio_codec:
+        if audio_codec and audio_codec != "opus":
             audio_format = RAW_AUDIO_FORMATS.get(audio_codec, "aac")
             options = ({"sample_rate": str(sample_rate), "ch_layout": "mono" if channels == 1 else "stereo"}
                        if audio_codec in RAW_AUDIO_FORMATS else {})
@@ -324,6 +376,8 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
             streams[1].codec_context.codec_tag = "hvc1"
         if audio is not None:
             streams[2] = target.add_stream_from_template(audio.streams.audio[0])
+        elif audio_codec == "opus":
+            streams[2] = _add_opus_stream(target, channels)
         pending = {}
         intervals = {}
         previous = {}
@@ -359,6 +413,8 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
             if kind == 2 and audio_codec in RAW_AUDIO_FORMATS:
                 width = 2 if audio_codec == "pcm_s16le" else 1
                 packet.duration = round(Fraction(packet.size, width * channels * sample_rate) * 1_000_000)
+            elif kind == 2 and audio_codec == "opus":
+                packet.duration = round(opus_duration(bytes(packet)) * 1_000_000)
             elif kind == 2:
                 packet.duration = round(Fraction(1024, sample_rate) * 1_000_000)
             else:

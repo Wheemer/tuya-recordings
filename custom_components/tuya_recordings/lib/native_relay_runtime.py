@@ -1584,6 +1584,11 @@ class NativeRelayRuntimeSession:
                 )
             except NativePlaybackCompleted as err:
                 if saw_video:
+                    if not saw_audio and (audio_records := getattr(playback, "audio_records_received", 0)):
+                        raise NativeRelayRuntimeError(
+                            f"Camera completed SD playback with {audio_records} audio records but no usable audio "
+                            f"({playback.transport_diagnostics})"
+                        ) from err
                     return
                 raise NativeRelayRuntimeError(
                     "Camera completed SD playback before delivering video "

@@ -163,6 +163,7 @@ class NativePlaybackEventAudit:
                 "g711a",
                 "pcma",
                 "pcm_s16le",
+                "opus",
             }:
                 self.audio_packets += 1
         self._forward(event)

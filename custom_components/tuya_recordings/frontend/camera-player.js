@@ -661,11 +661,12 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           if (audioTimestampScaleHint) audioTimestampScale = audioTimestampScaleHint;
           if (!audioSampleRate || !audioChannels) throw new Error('Camera audio format is invalid');
           debug('audio-format', { sampleRate: audioSampleRate, channels: audioChannels });
-        } else if (kind === 7) {
-          if (!audioTimestampScaleHint) throw new Error('AAC camera clock is unavailable');
+        } else if (kind === 7 || kind === 11) {
+          const format = kind === 11 ? 'Opus' : 'AAC';
+          if (!audioTimestampScaleHint) throw new Error(format + ' camera clock is unavailable');
           if (!aacSourceBuffer) {
-            const audioMime = 'audio/mp4; codecs="mp4a.40.2"';
-            if (!MediaSourceType.isTypeSupported(audioMime)) throw new Error('AAC Media Source playback is unavailable');
+            const audioMime = kind === 11 ? 'audio/mp4; codecs="opus"' : 'audio/mp4; codecs="mp4a.40.2"';
+            if (!MediaSourceType.isTypeSupported(audioMime)) throw new Error(format + ' Media Source playback is unavailable');
             firstAacTimestamp = timestamp;
             aacMediaSource = new MediaSourceType();
             aacObjectUrl = URL.createObjectURL(aacMediaSource);
@@ -698,11 +699,11 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           try {
             await appendBuffer(aacSourceBuffer, payload, signal);
           } catch (error) {
-            throw new Error('Browser rejected the AAC stream', { cause: error });
+            throw new Error('Browser rejected the ' + format + ' stream', { cause: error });
           }
           if (aacSourceBuffer.buffered.length &&
               aacSourceBuffer.buffered.end(aacSourceBuffer.buffered.length - 1) - aacElement.currentTime > 15) {
-            throw new Error('Camera AAC exceeded its buffered audio limit');
+            throw new Error('Camera ' + format + ' exceeded its buffered audio limit');
           }
           syncAac();
         } else if (kind === 8) {

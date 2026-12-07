@@ -49,13 +49,14 @@ def media_info(codec_name, codec_id, *, frame_no=1, key_frame=False, sample_rate
 
 
 @pytest.mark.parametrize("audio_codec, codec_id, stream_codec", [
-    ("g711u", 133, "pcm_mulaw"), ("g711a", 132, "pcm_alaw"),
+    ("g711u", 133, "pcm_mulaw"), ("g711a", 132, "pcm_alaw"), ("opus", 86076, "opus"),
 ])
 def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec):
     from custom_components.tuya_recordings.lib.native_mux import (
         BROWSER_STREAM_VIDEO_CODEC,
         BROWSER_STREAM_AUDIO_G711U,
         BROWSER_STREAM_AUDIO_G711A,
+        BROWSER_STREAM_AUDIO_OPUS_MP4,
         _h264_nals,
     )
     from custom_components.tuya_recordings.lib.native_thumbnail import (
@@ -75,6 +76,14 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     with av.open(io.BytesIO(raw), format="hevc") as source:
         packets = [bytes(packet) for packet in source.demux(video=0) if packet.size]
     assert len(packets) == 5
+    audio_payload = b"\xff\x99\x19\x7f" * 200
+    if audio_codec == "opus":
+        ogg = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "0.1", "-c:a", "libopus", "-frame_duration", "100", "-f", "ogg", "pipe:1",
+        ], timeout=15)
+        with av.open(io.BytesIO(ogg)) as source:
+            audio_payload = next(bytes(packet) for packet in source.demux(audio=0) if packet.size)
     chunks = []
     timeline_chunks = []
     timeline_events = []
@@ -103,8 +112,8 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
                 **media_info("", 173, frame_no=index, key_frame=index == 0),
                 "timestamp": index * 100, "timestampScale": 1000,
             })
-            audio = event(NativePlaybackFrameType.MEDIA_CODEC, b"\xff\x99\x19\x7f" * 200, {
-                **media_info(audio_codec, codec_id, frame_no=index, sample_rate=8000, channels=1),
+            audio = event(NativePlaybackFrameType.MEDIA_CODEC, audio_payload, {
+                **media_info("", codec_id, frame_no=index, sample_rate=48000 if audio_codec == "opus" else 8000, channels=1),
                 "timestamp": index * 100, "timestampScale": 1000,
             })
             for muxer in (audit, browser):
@@ -128,7 +137,8 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
         assert any(any(bytes(plane)) for frame in output.decode(audio=0) for plane in frame.planes)
     records = [(chunk[0], chunk[13:]) for chunk in chunks if len(chunk) >= 13]
     assert next(data for kind, data in records if kind == BROWSER_STREAM_VIDEO_CODEC).startswith(b"hvc1.1.")
-    audio_record = BROWSER_STREAM_AUDIO_G711A if codec_id == 132 else BROWSER_STREAM_AUDIO_G711U
+    audio_record = {132: BROWSER_STREAM_AUDIO_G711A, 133: BROWSER_STREAM_AUDIO_G711U,
+                    86076: BROWSER_STREAM_AUDIO_OPUS_MP4}[codec_id]
     assert any(kind == audio_record for kind, _ in records)
     assert records.index(next(item for item in records if item[0] == BROWSER_STREAM_VIDEO_CODEC)) < (
         records.index(next(item for item in records if item[0] == BROWSER_STREAM_VIDEO))
@@ -148,6 +158,29 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     headers = [chunk for chunk in timeline_chunks if chunk.startswith(BROWSER_STREAM_MAGIC)]
     assert headers == [browser_stream_header(1, 100), browser_stream_header(2, 300), browser_stream_header(3, 200)]
     assert sum(chunk[0] == BROWSER_STREAM_VIDEO_CODEC for chunk in timeline_chunks) == 3
+
+
+def test_opus_packets_are_copied_into_decodable_browser_audio():
+    from custom_components.tuya_recordings.lib.native_packet_cache import TimestampedOpusMuxer, opus_duration
+
+    ogg = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-t", "0.2", "-c:a", "libopus", "-f", "ogg", "pipe:1",
+    ], timeout=15)
+    with av.open(io.BytesIO(ogg)) as source:
+        packets = [bytes(packet) for packet in source.demux(audio=0) if packet.size]
+    chunks = []
+    mux = TimestampedOpusMuxer(1, chunks.append)
+    for index, packet in enumerate(packets):
+        assert float(opus_duration(packet)) == 0.02
+        mux.push(packet, index * 20, 1000, True)
+    mux.close()
+    mp4 = b"".join(chunks)
+    with av.open(io.BytesIO(mp4)) as output:
+        assert output.streams.audio[0].codec_context.name == "opus"
+        assert [bytes(packet) for packet in output.demux(audio=0) if packet.size] == packets
+    with av.open(io.BytesIO(mp4)) as output:
+        assert any(any(bytes(plane)) for frame in output.decode(audio=0) for plane in frame.planes)
 
 
 def test_native_muxer_remuxes_raw_video_and_audio_packets(tmp_path, monkeypatch):

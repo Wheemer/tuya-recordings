@@ -15,7 +15,7 @@ from custom_components.tuya_recordings.lib.native_simple_rtp import (
 
 
 def test_audio_dispatch_matches_native_jump_table():
-    assert SIMPLE_AUDIO_CODECS == {0: 133, 8: 132, 97: 4, 99: 0xFFFE}
+    assert SIMPLE_AUDIO_CODECS == {0: 133, 8: 132, 97: 4, 99: 0xFFFE, 111: 86076}
 
 
 def test_hevc_aggregation_and_fragmentation_preserve_annex_b_and_camera_time():
@@ -78,13 +78,15 @@ def test_audio_extension_supplies_format_indices():
     assert packet.audio_format_indices == (3, 1, 1)
 
 
-def test_aac_audio_strips_sdk_au_header_without_changing_bytes():
+@pytest.mark.parametrize("header", [b"\x00\x10\x00\x50", b"\x00\x00\x00\x00"])
+def test_aac_audio_strips_sdk_au_header_without_changing_bytes(header):
     payload = b"aac-packet"
-    header = b"\x00\x10" + (len(payload) << 3).to_bytes(2, "big")
     packet = NativeRtpPacket(97, True, 1, 90000, 1, header + payload)
     assert simple_audio_payload(packet) == payload
-    with pytest.raises(NativeSimpleRtpError, match="AU size"):
-        simple_audio_payload(NativeRtpPacket(97, True, 1, 90000, 1, header + payload + b"x"))
+    with pytest.raises(NativeSimpleRtpError, match="ADTS frame"):
+        simple_audio_payload(NativeRtpPacket(97, True, 1, 90000, 1, header))
+    with pytest.raises(NativeSimpleRtpError, match="ADTS frame"):
+        simple_audio_payload(NativeRtpPacket(97, True, 1, 90000, 1, header + b"x" * 8185))
 
 
 def test_parses_captured_simple_media_packet_incrementally():
