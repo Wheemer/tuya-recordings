@@ -1328,7 +1328,7 @@ class TuyaRecordingsClient:
             )
             if cancellation.is_set():
                 raise CameraWorkCancelled("Recording download cancelled")
-            _finalize_mp4_for_browser(temp_output_path, output_path)
+            _finalize_mp4_for_browser(temp_output_path, output_path, require_audio=False)
             temp_output_path.unlink(missing_ok=True)
         except (CameraWorkCancelled, CameraWorkBusy, TuyaRecordingsAuthError):
             self._cleanup_failed_download(temp_output_path, output_path)

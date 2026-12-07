@@ -16,8 +16,7 @@ def finalize_mp4_for_browser(input_path: Path, output_path: Path, *, require_aud
     temp_path.unlink(missing_ok=True)
     streams = _probe_stream_codecs(input_path)
     _log_streams(streams, "before_finalization", input_path.name)
-    if require_audio:
-        _validate_audio_video_streams(streams, "before_finalization")
+    _validate_audio_video_streams(streams, "before_finalization", require_audio=require_audio)
     raw_audio = any(stream.get("codec_name") in {"pcm_s16le", "pcm_mulaw", "pcm_alaw"}
                     for stream in streams or [])
     result = subprocess.run(
@@ -49,12 +48,11 @@ def finalize_mp4_for_browser(input_path: Path, output_path: Path, *, require_aud
     if not temp_path.exists() or temp_path.stat().st_size <= 0:
         temp_path.unlink(missing_ok=True)
         raise RuntimeError("ffmpeg did not create a browser-playable Tuya recording")
-    if require_audio:
-        try:
-            _require_audio_video_streams(temp_path)
-        except Exception:
-            temp_path.unlink(missing_ok=True)
-            raise
+    try:
+        _require_audio_video_streams(temp_path, require_audio=require_audio)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
     temp_path.replace(output_path)
 
 
@@ -108,10 +106,10 @@ def extract_thumbnail_from_mp4(input_path: Path, output_path: Path) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def _require_audio_video_streams(path: Path) -> None:
+def _require_audio_video_streams(path: Path, *, require_audio: bool = True) -> None:
     streams = _probe_stream_codecs(path)
     _log_streams(streams, "after_finalization", path.name)
-    _validate_audio_video_streams(streams, "after_finalization")
+    _validate_audio_video_streams(streams, "after_finalization", require_audio=require_audio)
 
 
 def _log_streams(streams: list[dict] | None, stage: str, recording: str) -> None:
@@ -120,12 +118,12 @@ def _log_streams(streams: list[dict] | None, stage: str, recording: str) -> None
     _LOGGER.debug("Tuya cached recording streams: recording=%s stage=%s streams=%s", recording, stage, summary)
 
 
-def _validate_audio_video_streams(streams: list[dict] | None, stage: str) -> None:
+def _validate_audio_video_streams(streams: list[dict] | None, stage: str, *, require_audio: bool = True) -> None:
     if streams is None:
         return
     has_video = any(stream.get("codec_type") == "video" for stream in streams)
     has_audio = any(stream.get("codec_type") == "audio" for stream in streams)
-    if not has_video or not has_audio:
+    if not has_video or (require_audio and not has_audio):
         raise RuntimeError(
             "Tuya recording is not playable with audio: "
             f"video_stream={has_video} audio_stream={has_audio} stage={stage}"

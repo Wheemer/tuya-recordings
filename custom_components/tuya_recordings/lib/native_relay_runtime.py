@@ -1583,10 +1583,10 @@ class NativeRelayRuntimeSession:
                     playback.receive_frame(), timeout=min(timeout, remaining)
                 )
             except NativePlaybackCompleted as err:
-                if saw_audio and saw_video:
+                if saw_video:
                     return
                 raise NativeRelayRuntimeError(
-                    "Camera completed SD playback before delivering both video and audio "
+                    "Camera completed SD playback before delivering video "
                     f"(video={saw_video}, audio={saw_audio}; {playback.transport_diagnostics})"
                 ) from err
             except TimeoutError as err:

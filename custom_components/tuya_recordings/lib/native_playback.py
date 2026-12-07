@@ -61,9 +61,11 @@ class NativePlaybackSessionRunner:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.unlink(missing_ok=True)
         with self.muxer_factory(output_path) as muxer:
+            if isinstance(muxer, NativePlaybackMuxer):
+                muxer.require_audio = False
             audit = NativePlaybackEventAudit(muxer.handle_event)
             self._start_playback(request, audit.handle_event)
-            audit.require_audio_video()
+            audit.require_audio_video(allow_completed_video_only=True)
         if not looks_like_mp4(output_path):
             raise NativePlaybackError("APK-native playback did not create a media file")
 
@@ -165,10 +167,10 @@ class NativePlaybackEventAudit:
                 self.audio_packets += 1
         self._forward(event)
 
-    def require_audio_video(self) -> None:
+    def require_audio_video(self, *, allow_completed_video_only: bool = False) -> None:
         if self.video_packets <= 0:
             raise NativePlaybackError("APK-native playback emitted no raw video packets")
-        if self.audio_packets <= 0:
+        if self.audio_packets <= 0 and not (allow_completed_video_only and self.finished):
             raise NativePlaybackError("APK-native playback emitted no raw audio packets")
 
 
