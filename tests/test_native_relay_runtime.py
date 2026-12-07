@@ -23,6 +23,7 @@ from custom_components.tuya_recordings.lib.native_relay_media import (
 )
 from custom_components.tuya_recordings.lib.native_relay_runtime import (
     NativeRelayPlaybackWorker,
+    NativeRecordingMediaStall,
     NativeRelayRuntimeError,
     NativeRelayRuntimePool,
     NativeRelayRuntimeSession,
@@ -100,15 +101,30 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
     assert playback.stop_count == 1
 
 
-@pytest.mark.parametrize("with_audio, dropped_audio", [(False, False), (True, False), (False, True)])
-def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_path, monkeypatch, with_audio, dropped_audio):
+@pytest.mark.parametrize("with_audio, dropped_audio, download_wire", [
+    (False, False, None), (True, False, None), (False, True, None),
+    (True, False, (11, 0)), (True, False, (100, 8)), (True, False, (100, 16)),
+])
+def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
+    tmp_path, monkeypatch, with_audio, dropped_audio, download_wire,
+):
     import subprocess
     from types import SimpleNamespace
     import av
     from custom_components.tuya_recordings import client as module
     from custom_components.tuya_recordings.lib.commands import CameraCommandQueue
     from custom_components.tuya_recordings.lib.native_playback import NativePlaybackSessionRunner
-    from custom_components.tuya_recordings.lib.native_relay_playback import NativePlaybackCompleted
+    from custom_components.tuya_recordings.lib.native_relay_playback import (
+        NativePlaybackCompleted,
+        NativeRelayPlaybackSession,
+    )
+    from custom_components.tuya_recordings.lib.native_simple import NativeSimpleCommandDecoder
+    from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.transport.direct_session import DirectSession
+    from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.crypto import encrypt_record
+    from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.transport.kcp_segment import (
+        CMD_PUSH,
+        build_segment,
+    )
 
     raw = tmp_path / "source.h264"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
@@ -161,11 +177,98 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
     playback = Download()
     runtime = NativeRelayRuntimeSession(camera_config(), app_session=APP_SESSION)
 
+    async def run_native_download(request, event_handler):
+        relay = NativeRelayPlaybackSession(
+            replace(camera_config(), app_uid="uid", app_sid="sid", app_ecode="ecode"),
+            {**APP_SESSION, "mobile_mqtts_url": "ssl://m1.tuyaus.com:8884"},
+        )
+        relay._connected = True
+        relay._control = object()
+        relay._ended = asyncio.get_running_loop().create_future()
+        relay._session = DirectSession(lambda _: None)
+        relay.download_device_version = (1, 1) if download_wire == (11, 0) else (1, 2)
+        async def query_recordings(day):
+            page = await playback.query_recordings(day)
+            if download_wire == (100, 16):
+                return replace(page, items=tuple(
+                    replace(item, start_time=request.start, end_time=request.end,
+                            encrypt=1, uuid="fixture-recording") for item in page.items
+                ))
+            return page
+
+        relay.query_recordings = query_recordings
+        key = bytes(range(16))
+        secret = "0123456789abcdef"
+        if download_wire == (100, 16):
+            runtime.media_secrets = SimpleNamespace(secret=lambda _: secret)
+
+        def control(req, high, low, data):
+            plain = struct.pack("<IIIHHI", 0x12345678, req, 1, high, low, len(data)) + data
+            relay._on_control_record(encrypt_record(key, plain), key)
+
+        def send(command):
+            [decoded] = NativeSimpleCommandDecoder().feed(command)
+            assert (decoded.high_command, decoded.low_command) == download_wire
+            req = decoded.request_id
+            start, end = struct.unpack_from("<2I", decoded.payload, 8)
+            assert (start, end) == (request.start, request.end)
+            if download_wire != (100, 16):
+                control(req, *download_wire, struct.pack(
+                    "<11I", 0, 0, 0, 0, 0, 133, 0, 0, 0, 0, 3 if download_wire == (11, 0) else 1,
+                ))
+            else:
+                control(req, *download_wire, struct.pack("<3I", 0, 0, 1))
+            sequence_number = 0
+
+            def frame(kind, timestamp, data, task):
+                nonlocal sequence_number
+                info = b""
+                if download_wire == (100, 16):
+                    iv = bytes(range(16, 32))
+                    info = bytearray(60)
+                    struct.pack_into("<6H", info, 0, 133 if kind == 3 else 1, 0, 0, 0, 1, 0)
+                    info[12:29] = b"fixture-recording"
+                    info[44:60] = iv
+                    padding = 16 - len(data) % 16
+                    encryptor = Cipher(algorithms.AES(secret.encode()), modes.CBC(iv)).encryptor()
+                    data = encryptor.update(data + bytes([padding]) * padding) + encryptor.finalize()
+                wire = struct.pack("<HHIQIIII", kind, bool(info), len(data), timestamp, 0, 0, task, 0) + info + data
+                for offset in range(0, len(wire), 900):
+                    relay._session.input_segment(build_segment(
+                        3, CMD_PUSH, 0, 128, 0, sequence_number, 0, wire[offset:offset + 900],
+                    ))
+                    sequence_number += 1
+
+            frame(1, start * 1000, packets[0], req + 0x10000)
+            for index, video in enumerate(packets):
+                timestamp = start * 1000 + index * 200
+                frame(1, timestamp, video, req)
+                audio = bytes([start & 0xFF, 0, 0xAA, 0x2A]) * 200
+                frame(3, timestamp, audio, req)
+                frame(3, timestamp, audio, req)
+            reply = (11, 1) if download_wire == (11, 0) else download_wire
+            control(req + 0x10000, *reply, struct.pack("<3I", 0, 1, 3))
+            assert not relay._playback_complete.is_set()
+            control(req, *reply, struct.pack("<3I", 0, 1, 3))
+            assert relay._playback_complete.is_set()
+
+        relay._send_control = send
+        try:
+            await runtime._stream_connected(relay, request, event_handler)
+        finally:
+            await relay._session.async_close()
+
     def start_playback(request, event_handler):
-        asyncio.run(runtime._stream_connected(playback, request, event_handler))
+        if download_wire:
+            asyncio.run(run_native_download(request, event_handler))
+        else:
+            asyncio.run(runtime._stream_connected(playback, request, event_handler))
 
     def receive(_dev, _config, _auth, start, end, output, **kwargs):
-        NativePlaybackSessionRunner(start_playback).receive_clip(start, end, output)
+        NativePlaybackSessionRunner(start_playback).receive_clip(
+            start, end, output, native_download=bool(download_wire),
+            catalog_day=date(2026, 1, 1) if download_wire == (100, 16) else None,
+        )
 
     monkeypatch.setattr(module, "CAMERA_COMMANDS", CameraCommandQueue())
     monkeypatch.setattr(module, "MEDIA_SYNC_INTER_ATTEMPT_DELAY", 0)
@@ -183,7 +286,8 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
         assert playback.stop_count == 1
         return
     assert result["downloaded"] == 2 and result["failed"] == 0
-    assert len(playback.start_calls) == playback.stop_count == 2
+    if not download_wire:
+        assert len(playback.start_calls) == playback.stop_count == 2
     for start in (10000, 11800):
         output = client.clip_path("camera", start, start + 1)
         with av.open(str(output)) as saved:
@@ -1614,8 +1718,11 @@ def test_catalog_timeout_reports_relay_diagnostics():
     assert playback.closed is True
 
 
-def test_playback_timeout_reports_media_state_and_transport_diagnostics():
+@pytest.mark.parametrize("video", [False, True])
+def test_playback_timeout_reports_media_state_and_transport_diagnostics(video):
     playback = HangingMediaPlayback()
+    if video:
+        playback.frames.put_nowait(wire_frame(b"\x00\x00\x00\x01\x65v", frame_type=1))
     session = NativeRelayRuntimeSession(
         camera_config(),
         app_session=APP_SESSION,
@@ -1624,12 +1731,12 @@ def test_playback_timeout_reports_media_state_and_transport_diagnostics():
     )
 
     with pytest.raises(
-        NativeRelayRuntimeError,
+        NativeRecordingMediaStall if video else NativeRelayRuntimeError,
         match=(
-            r"video=False, audio=False; transport=direct-ice, "
+            rf"video={video}, audio=False; transport=direct-ice, "
             r"relay=disabled, session=\(routed=0:0x81=4\)"
         ),
-    ):
+    ) as caught:
         session.start_playback_stream(
             NativePlaybackRequest(
                 start=100,
@@ -1639,6 +1746,7 @@ def test_playback_timeout_reports_media_state_and_transport_diagnostics():
             lambda event: None,
         )
     assert playback.closed is True
+    assert isinstance(caught.value, NativeRecordingMediaStall) is video
 
 
 def test_browser_handoff_cancels_camera_handshake_promptly():

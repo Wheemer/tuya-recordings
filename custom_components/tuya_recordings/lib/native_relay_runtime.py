@@ -35,6 +35,10 @@ class NativeRelayRuntimeError(RuntimeError):
     """The bounded APK-native playback transaction failed."""
 
 
+class NativeRecordingMediaStall(NativeRelayRuntimeError):
+    """An acknowledged recording delivered video before stalling."""
+
+
 class _PlaybackPositionMissing(NativeRelayRuntimeError):
     """A successful SD catalog query did not contain the requested time."""
 
@@ -1130,16 +1134,24 @@ class NativeRelayRuntimeSession:
         playback_secrets, _ = await asyncio.to_thread(self._playback_secrets, request)
         sink = NativePlaybackEventSink(event_handler, protocol=self.protocol)
         started = False
+        download_version = getattr(playback, "download_device_version", None)
+        download = request.native_download and download_version is not None and (
+            not request.encrypted or (download_version[0] >= 1 and download_version[1] > 1)
+        )
         try:
-            await self._wait_cancelable(
-                playback.start(
+            operation = (
+                playback.start_download(start=request.start, end=request.end, extended=request.encrypted)
+                if download else playback.start(
                     start=request.start,
                     end=request.end,
                     play_time=request.position,
                     encrypted=request.encrypted,
                     fragments_json=request.fragments_json,
                     play_mode_supported=request.play_mode_supported,
-                ),
+                )
+            )
+            await self._wait_cancelable(
+                operation,
                 timeout=self.signaling_timeout + 15,
             )
             started = True
@@ -1155,6 +1167,7 @@ class NativeRelayRuntimeSession:
                 request,
                 playback_secrets=playback_secrets,
                 recording_uuid=request.encryption_uuid,
+                require_completion=download,
             )
         except NativeThumbnailReady:
             return
@@ -1553,6 +1566,7 @@ class NativeRelayRuntimeSession:
         *,
         playback_secrets: dict[str, str],
         recording_uuid: str,
+        require_completion: bool = False,
     ) -> None:
         loop = asyncio.get_running_loop()
         startup_deadline = loop.time() + self.first_frame_timeout
@@ -1568,14 +1582,14 @@ class NativeRelayRuntimeSession:
                 raise NativeRelayRuntimeError("Native playback was cancelled")
             remaining = (media_deadline or startup_deadline) - loop.time()
             if remaining <= 0:
-                if media_deadline is not None and saw_audio and saw_video:
+                if not require_completion and media_deadline is not None and saw_audio and saw_video:
                     return
                 raise NativeRelayRuntimeError(
                     "Native playback exceeded its bounded deadline"
                 )
             timeout = (
                 self.end_idle_timeout
-                if saw_audio and saw_video
+                if not require_completion and saw_audio and saw_video
                 else self.first_frame_timeout
             )
             try:
@@ -1595,9 +1609,10 @@ class NativeRelayRuntimeSession:
                     f"(video={saw_video}, audio={saw_audio}; {playback.transport_diagnostics})"
                 ) from err
             except TimeoutError as err:
-                if saw_audio and saw_video:
+                if not require_completion and saw_audio and saw_video:
                     return
-                raise NativeRelayRuntimeError(
+                error_type = NativeRecordingMediaStall if saw_video else NativeRelayRuntimeError
+                raise error_type(
                     "Native playback did not deliver both video and audio "
                     f"(video={saw_video}, audio={saw_audio}; "
                     f"{playback.transport_diagnostics})"
@@ -1621,7 +1636,7 @@ class NativeRelayRuntimeSession:
                     )
                 if frame.payload and second > request.end and (saw_audio if track else saw_video):
                     ended_tracks.add(track)
-                if ended_tracks == {0, 1} and saw_audio and saw_video:
+                if not require_completion and ended_tracks == {0, 1} and saw_audio and saw_video:
                     _LOGGER.debug(
                         "Native recording interval complete: requested=%s..%s excluded=%s",
                         request.start, request.end, rejected,
@@ -1633,6 +1648,8 @@ class NativeRelayRuntimeSession:
                     audio_codec_info = frame.codec_info
                 elif audio_codec_info is not None:
                     frame = replace(frame, codec_info=audio_codec_info)
+                elif require_completion and playback.download_audio_info is not None:
+                    frame = replace(frame, codec_info=playback.download_audio_info)
             converted = self._convert_frame(frame, playback_secrets, recording_uuid,
                                             trace=not frame.is_audio and traced_video < 8,
                                             trace_device=self.config.dev_id)

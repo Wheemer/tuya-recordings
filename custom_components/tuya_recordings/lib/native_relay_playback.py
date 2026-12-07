@@ -51,6 +51,7 @@ from .native_lan_signaling import (
     NativeLanUnavailableError,
 )
 from .native_playback_stream import (
+    NativeDownloadStreamParser,
     NativePlaybackCodecInfo,
     NativePlaybackStreamFrame,
     NativePlaybackStreamParser,
@@ -79,6 +80,9 @@ from .native_simple import (
     encode_catalog_request,
     encode_paged_catalog_request,
     encode_recording_month_request,
+    encode_recording_download,
+    is_recording_download_complete,
+    recording_download_audio_format,
     decode_recording_month_reply,
     encode_event_catalog_request,
     encode_playback_start,
@@ -254,6 +258,11 @@ class NativeRelayPlaybackSession:
         self._playback_response_details: list[str] = []
         self._playback_bounds: tuple[int, int] | None = None
         self._playback_complete = asyncio.Event()
+        self.download_device_version: tuple[int, int] | None = None
+        self._download_route: tuple[int, int] | None = None
+        self._download_parser: NativeDownloadStreamParser | None = None
+        self._download_ready = asyncio.Event()
+        self.download_audio_info: NativePlaybackCodecInfo | None = None
         self._fragment_end = "not_received"
         self._sd_status_signaling_details = "not_used"
         self._sd_status_deadline: float | None = None
@@ -1616,6 +1625,53 @@ class NativeRelayPlaybackSession:
         await self._wait_for_control_response(stream_id, (7, 2))
         self._playback_paused = False
 
+    async def start_download(self, *, start: int, end: int, extended: bool = False) -> None:
+        """Start an SD download on the dedicated reliable channel."""
+        self._require_connected()
+        if self._session is None or self.download_device_version is None or self._playback_started:
+            raise NativeRelayPlaybackError("Native SD download transport is unavailable")
+        stream_id = playback_stream_id(task_id=self._next_task_id, request_id=self._next_request_id)
+        route, command = encode_recording_download(
+            request_id=stream_id, channel=0, start=start, end=end,
+            device_version=self.download_device_version, fragments=((start, end),),
+            extended=extended,
+        )
+        self._allocate_request_id()
+        self._next_task_id += 1
+        self._reset_media_state()
+        self._stream_id = stream_id
+        self._download_route = route
+        self._download_ready = asyncio.Event()
+        self.download_audio_info = None
+        self._download_parser = NativeDownloadStreamParser(stream_id >> 16)
+        self._session.conversation(3).set_message_handler(self._on_download_record)
+        self._playback_started = True
+        _LOGGER.debug(
+            "Native SD download started: command=%s/%s task=%s start=%s end=%s",
+            *route, stream_id >> 16, start, end,
+        )
+        self._send_control(command)
+        try:
+            async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
+                while not self._download_ready.is_set():
+                    await self._receive_or_transport_failure(self._control_messages)
+        except BaseException:
+            await self.stop()
+            raise
+
+    def _on_download_record(self, record: bytes) -> None:
+        if self._download_parser is None:
+            return
+        try:
+            frames = self._download_parser.feed(record)
+        except ValueError as err:
+            self._fail_transport(NativeRelayPlaybackError(f"Invalid SD download framing: {err}"))
+            return
+        for frame in frames:
+            if frame.is_audio:
+                self.audio_records_received += 1
+            self._put_nowait(self._media_frames, frame, "download")
+
     async def receive_frame(self) -> NativePlaybackStreamFrame:
         self._require_connected()
         if not self._playback_started:
@@ -1630,6 +1686,8 @@ class NativeRelayPlaybackSession:
         except asyncio.QueueEmpty:
             pass
         if self._playback_complete.is_set():
+            if self._download_parser is not None:
+                self._download_parser.finish()
             raise NativePlaybackCompleted
         receive = asyncio.create_task(self._media_frames.get())
         complete = asyncio.create_task(self._playback_complete.wait())
@@ -1643,6 +1701,8 @@ class NativeRelayPlaybackSession:
             try:
                 return self._media_frames.get_nowait()
             except asyncio.QueueEmpty:
+                if self._download_parser is not None:
+                    self._download_parser.finish()
                 raise NativePlaybackCompleted from None
         finally:
             for task in (receive, complete):
@@ -1653,6 +1713,17 @@ class NativeRelayPlaybackSession:
     async def stop(self) -> None:
         """Stop active SD playback using the native SDK's ordered commands."""
         if not self._playback_started:
+            return
+        if self._download_route is not None:
+            completed = self._playback_complete.is_set()
+            if self._session is not None:
+                self._session.conversation(3).set_message_handler(None)
+            self._download_parser = None
+            self._download_route = None
+            self._playback_started = False
+            self._stream_id = None
+            if not completed:
+                await self.close()
             return
         if self._stop_incomplete:
             raise NativeRelayPlaybackError("Previous playback stop did not complete; close the transport")
@@ -1995,6 +2066,28 @@ class NativeRelayPlaybackSession:
             return
         for command in commands:
             classified = f"{command.high_command}/{command.low_command}"
+            if self._download_route is not None and self._stream_id is not None and command.control == 1:
+                audio_format = recording_download_audio_format(
+                    command, route=self._download_route, request_id=self._stream_id,
+                )
+                if audio_format is not None and all(value <= 0xFFFF for value in audio_format):
+                    raw = struct.pack("<6H", *audio_format, 0, 0) + bytes(48)
+                    self.download_audio_info = NativePlaybackCodecInfo(*audio_format, 0, 0, raw)
+                    self._download_ready.set()
+                if (
+                    self._download_route == (100, 16)
+                    and (command.high_command, command.low_command) == self._download_route
+                    and command.request_id == self._stream_id
+                    and len(command.payload) >= 12
+                    and int.from_bytes(command.payload[8:12], "little") == 1
+                ):
+                    self._download_ready.set()
+                if is_recording_download_complete(command, route=self._download_route, request_id=self._stream_id):
+                    self._playback_complete.set()
+            if (command.high_command, command.low_command) == (10, 0) and len(command.payload) >= 4:
+                # OnCommandPackageRecved splits the first native uint32 into major and minor.
+                version = int.from_bytes(command.payload[:4], "little")
+                self.download_device_version = (version >> 16, version & 0xFFFF)
             if (
                 self._playback_started
                 and self._stream_id is not None

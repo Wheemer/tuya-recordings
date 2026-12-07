@@ -6,9 +6,32 @@ from custom_components.tuya_recordings.lib.native_playback_stream import (
     PLAYBACK_AUDIO_FRAME_TYPE,
     PLAYBACK_CODEC_INFO_BYTES,
     PLAYBACK_MAX_PAYLOAD_BYTES,
+    NativeDownloadStreamParser,
     NativePlaybackStreamError,
     NativePlaybackStreamParser,
 )
+
+
+def test_download_frames_use_little_endian_and_reject_stale_tasks():
+    def wire(kind, task, payload, metadata=b""):
+        return (
+            struct.pack("<HHIQIIII", kind, bool(metadata), len(payload),
+                        0x100000002, 0, 0, (task << 16) | 9, 0)
+            + metadata + payload
+        )
+
+    metadata = struct.pack("<6H", 4, 8, 1, 1, 0, 0) + bytes(48)
+    sequence = wire(1, 6, b"old") + wire(1, 7, b"video") + wire(3, 7, b"audio", metadata)
+    parser = NativeDownloadStreamParser(7)
+    frames = []
+    for offset in range(0, len(sequence), 9):
+        frames.extend(parser.feed(sequence[offset:offset + 9]))
+    parser.finish()
+
+    video, audio = frames
+    assert (video.payload, audio.payload) == (b"video", b"audio")
+    assert (video.field_8, video.field_12) == (1, 2)
+    assert audio.is_audio and audio.codec_info.sample_rate == 48000
 
 
 def frame(payload=b"encoded", *, frame_type=1, info=None, fields=(2, 3, 4, 5, 6, 7)):

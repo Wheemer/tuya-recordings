@@ -291,6 +291,65 @@ def encode_playback_start_fragments(
     return _command(stream_id, 0, 7, 21, bytes(payload))
 
 
+def encode_recording_download(
+    *, request_id: int, channel: int, start: int, end: int,
+    device_version: tuple[int, int], fragments: tuple[tuple[int, int], ...],
+    extended: bool = False,
+) -> tuple[tuple[int, int], bytes]:
+    """Encode the APK download command selected by negotiated device version."""
+    _uint32("request_id", request_id)
+    for name, value in (("channel", channel), ("start", start), ("end", end)):
+        _uint32(name, value)
+    if end <= start:
+        raise NativeSimpleError("Download bounds are invalid")
+    if device_version[0] < 1 or device_version[1] <= 1:
+        route = (11, 0)
+        payload = struct.pack("<4I", 0, 0, start, end)
+    else:
+        if not 1 <= len(fragments) <= 400:
+            raise NativeSimpleError("Download fragment count is invalid")
+        route = (100, 16 if extended else 8)
+        payload = bytearray(struct.pack("<4I32xI", channel, 0, start, end, len(fragments)))
+        for first, last in fragments:
+            _uint32("fragment start", first)
+            _uint32("fragment end", last)
+            if not first < last or last < start or first > end:
+                raise NativeSimpleError("Download fragment bounds are invalid")
+            payload.extend(struct.pack("<2I", first, last))
+    return route, _command(request_id, 0, *route, bytes(payload))
+
+
+def is_recording_download_complete(
+    command: NativeSimpleCommand, *, route: tuple[int, int], request_id: int,
+) -> bool:
+    """Match only the current task's explicit SDK download completion."""
+    expected = (11, 1) if route == (11, 0) else route
+    if (
+        (command.high_command, command.low_command) != expected
+        or command.request_id >> 16 != request_id >> 16
+        or len(command.payload) < 12
+    ):
+        return False
+    status, result = struct.unpack_from("<2I", command.payload, 4)
+    return result == 3 and (route != (11, 0) or status == 1)
+
+
+def recording_download_audio_format(
+    command: NativeSimpleCommand, *, route: tuple[int, int], request_id: int,
+) -> tuple[int, int, int, int] | None:
+    """Read the default audio format from the SDK's 44-byte download reply."""
+    if (
+        (command.high_command, command.low_command) != route
+        or command.request_id != request_id
+        or len(command.payload) != 44
+    ):
+        return None
+    operation, result = struct.unpack_from("<2I", command.payload, 36)
+    if result != (3 if route == (11, 0) else 1) or (route != (11, 0) and operation):
+        return None
+    return struct.unpack_from("<4I", command.payload, 20)
+
+
 def encode_audio_open(*, stream_id: int, channel: int) -> bytes:
     """Encode the APK's playback audio-open operation (high 7, low 4)."""
     _uint32("stream_id", stream_id)

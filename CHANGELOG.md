@@ -1,5 +1,10 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-3 (2026-12-07)
+
+- Media Sync uses the camera's native SD download protocol when the negotiated version supports it, including the encrypted download route on newer cameras. Timeline playback is unchanged.
+- Skip an isolated stalled download and continue with the next recording from the same camera in the current pass. Retry the stalled recording after cooldown without blocking newer work.
+
 ## Tuya Recordings v0.4.17-2 (2026-12-07)
 
 - Play and cache SD recordings with Opus audio without transcoding. Browser playback requires Opus-in-MP4 support.

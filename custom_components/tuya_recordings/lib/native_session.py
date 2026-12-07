@@ -373,6 +373,7 @@ class NativePlaybackRequest:
     catalog_day: date | None = None
     encryption_uuid: str = ""
     seek_id: int | None = None
+    native_download: bool = False
 
     def validate(self) -> "NativePlaybackRequest":
         for name, value in (("start", self.start), ("end", self.end)):

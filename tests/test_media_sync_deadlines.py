@@ -85,6 +85,45 @@ def test_remux_failure_skips_only_that_camera_and_keeps_other_downloads(monkeypa
     assert not client._media_sync_lock.locked()
 
 
+@pytest.mark.parametrize("repeated_stall", [False, True])
+def test_stalled_clip_continues_same_pass_with_a_bound(monkeypatch, tmp_path, repeated_stall):
+    from custom_components.tuya_recordings.lib.native_relay_runtime import NativeRecordingMediaStall
+    clock = [10_000.0]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(module, "CAMERA_COMMANDS", CameraCommandQueue())
+    monkeypatch.setattr(module, "MEDIA_SYNC_INTER_ATTEMPT_DELAY", 0)
+    client = module.TuyaRecordingsClient({"media_sync_enabled": True}, media_storage_path=tmp_path)
+    index = {"cameras": [{"devId": "camera", "clips": [
+        {"start": start, "end": start + 10} for start in (300, 200, 100)
+    ]}]}
+    monkeypatch.setattr(client, "refresh_recent_recordings", lambda: index)
+    monkeypatch.setattr(client, "_recover_interrupted_media_sync", lambda: 0)
+    monkeypatch.setattr(client, "cleanup_cached_media", lambda *args: {})
+    attempts = []
+
+    def download(dev, start, end, path, **kwargs):
+        attempts.append(start)
+        if start == 300 or (repeated_stall and start == 200):
+            try:
+                raise NativeRecordingMediaStall("Native playback did not deliver both video and audio")
+            except NativeRecordingMediaStall as exc:
+                raise RuntimeError("APK-native playback stream failed") from exc
+
+    monkeypatch.setattr(client, "download_clip", download)
+    first = client.sync_recordings()
+    assert attempts == ([300, 200] if repeated_stall else [300, 200, 100])
+    assert first["failed"] == (2 if repeated_stall else 1)
+    assert first["downloaded"] == (0 if repeated_stall else 2)
+    assert first["failed_cameras"] == (["camera"] if repeated_stall else [])
+    if repeated_stall:
+        return
+    clock[0] += module.MEDIA_FAILURE_COOLDOWN + 1
+    attempts.clear()
+    second = client.sync_recordings()
+    assert attempts == [200, 100, 300]
+    assert second["downloaded"] == 2 and second["failed"] == 1
+
+
 @pytest.mark.parametrize("failure", ["cancel", "auth"])
 def test_sync_does_not_continue_after_cancellation_or_auth_failure(monkeypatch, tmp_path, failure):
     monkeypatch.setattr(module, "CAMERA_COMMANDS", CameraCommandQueue())
