@@ -130,12 +130,12 @@ class _ChunkWriter(io.RawIOBase):
 class TimestampedVideoMuxer:
     """Copy timestamped H264 access units into live fMP4 fragments."""
 
-    def __init__(self, first_packet, callback):
+    def __init__(self, first_packet, callback, *, video_codec="h264"):
         self.origin = None
         self.pending = None
         self.pending_pts = None
         self.interval = 40000
-        self.source = av.open(io.BytesIO(first_packet), format="h264")
+        self.source = av.open(io.BytesIO(first_packet), format=video_codec)
         self.writer = _ChunkWriter(callback)
         self.target = None
         try:
@@ -144,6 +144,8 @@ class TimestampedVideoMuxer:
             self.target = av.open(self.writer, "w", format="mp4", buffer_size=1024,
                 options={"movflags": "frag_every_frame+empty_moov+default_base_moof", "flush_packets": "1"})
             self.stream = self.target.add_stream_from_template(self.source.streams.video[0])
+            if video_codec == "hevc":
+                self.stream.codec_context.codec_tag = "hvc1"
         except BaseException as error:
             try:
                 self.close(flush=False)
@@ -247,7 +249,7 @@ def _reordered_video_timing(video, packet_path: Path, origin: Fraction):
         return None
     times = []
     order = []
-    decoder = av.CodecContext.create("h264", "r")
+    decoder = av.CodecContext.create(video.streams.video[0].codec_context.name, "r")
     decoder.thread_count = 1
     decoder.extradata = video.streams.video[0].codec_context.extradata
     cancellation = _WORK_CANCEL.get()
@@ -301,10 +303,10 @@ def _reordered_video_timing(video, packet_path: Path, origin: Fraction):
 
 def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
                        output_path: Path, *, audio_codec: str, sample_rate: int,
-                       channels: int, origin: Fraction) -> None:
+                       channels: int, origin: Fraction, video_codec: str = "h264") -> None:
     """Copy compressed/PCM packets into an ISO/QuickTime-family container."""
     with ExitStack() as stack:
-        video = stack.enter_context(av.open(str(video_path), format="h264"))
+        video = stack.enter_context(av.open(str(video_path), format=video_codec))
         video_timing = _reordered_video_timing(video, packet_path, origin)
         video_index = 0
         audio = None
@@ -318,6 +320,8 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
         target = stack.enter_context(av.open(str(output_path), "w", format=container,
                                              options={"movflags": "+faststart"}))
         streams = {1: target.add_stream_from_template(video.streams.video[0])}
+        if video_codec == "hevc":
+            streams[1].codec_context.codec_tag = "hvc1"
         if audio is not None:
             streams[2] = target.add_stream_from_template(audio.streams.audio[0])
         pending = {}

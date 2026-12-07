@@ -91,6 +91,7 @@ BROWSER_STREAM_AUDIO_G711A = 6
 BROWSER_STREAM_AUDIO_AAC_MP4 = 7
 BROWSER_STREAM_VIDEO_FORMAT = 8
 BROWSER_STREAM_CAMERA_CLOCK = 9
+BROWSER_STREAM_VIDEO_CODEC = 10
 _BROWSER_STREAM_HEADER = struct.Struct(">BQI")
 _BROWSER_STREAM_SEGMENT = struct.Struct(">IQ")
 _BROWSER_STREAM_AUDIO_FORMAT = struct.Struct(">IB")
@@ -135,6 +136,7 @@ class NativePlaybackMuxer:
     _pending_video_headers: bytes = field(default=b"", init=False, repr=False)
     _waiting_for_keyframe_logged: bool = field(default=False, init=False, repr=False)
     _header_trace_count: int = field(default=0, init=False, repr=False)
+    _video_codec: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.output_path = Path(self.output_path)
@@ -181,6 +183,7 @@ class NativePlaybackMuxer:
         self._origin = None
         self._waiting_for_keyframe_logged = False
         self._header_trace_count = 0
+        self._video_codec = ""
 
     def handle_event(self, event: dict[str, Any]) -> None:
         event = validate_playback_frame_event(event, protocol=self.protocol)
@@ -218,7 +221,7 @@ class NativePlaybackMuxer:
         try:
             mux_camera_packets(self._video_path, self._audio_path, self._packet_path,
                 self._temp_path, audio_codec=codec, sample_rate=rate, channels=channels,
-                origin=self._origin)
+                origin=self._origin, video_codec=self._video_codec or "h264")
         except Exception as err:
             raise NativeMuxError(f"Native packet remux failed: {err}") from err
         self._temp_path.replace(self.output_path)
@@ -233,6 +236,22 @@ class NativePlaybackMuxer:
 
     def _write_media_codec_packet(self, data: bytes, info: dict[str, Any]) -> None:
         codec = _codec_name(info)
+        if codec in {"h264", "avc", "hevc"}:
+            codec = "h264" if codec == "avc" else codec
+            if self._video_codec and self._video_codec != codec:
+                raise NativeMuxError("Camera changed video codec within a cached recording")
+            self._video_codec = codec
+        if codec == "hevc":
+            self._pending_video_headers, picture = _hevc_picture(
+                self._pending_video_headers, data, started=bool(self._video_bytes),
+            )
+            if picture is None:
+                return
+            data = picture
+            _append_bytes(self._video_path, data)
+            self._video_bytes += len(data)
+            self._record_packet(1, data, {**info, "isKeyFrame": _hevc_random_access(data)})
+            return
         if codec in {"h264", "avc"}:
             if len(self._pending_video_headers) + len(data) > MAX_PACKET_BYTES:
                 raise NativeMuxError("Native cached video headers exceed packet limit")
@@ -323,6 +342,8 @@ def _codec_name(info: dict[str, Any]) -> str:
         return codec.lower()
     if codec in {1, 27}:
         return "h264"
+    if codec == 173:
+        return "hevc"
     if codec in {4, 86018}:
         return "aac"
     if codec == 133:
@@ -653,6 +674,8 @@ class NativePlaybackBrowserStreamMuxer:
     _audio_format: tuple[int, int, int] | None = field(default=None, init=False, repr=False)
     _announced: bool = field(default=False, init=False, repr=False)
     _h264_parameter_sets: bytes = field(default=b"", init=False, repr=False)
+    _hevc_parameter_sets: bytes = field(default=b"", init=False, repr=False)
+    _video_codec: str = field(default="", init=False, repr=False)
     _packet_video: Any = field(default=None, init=False, repr=False)
     _video_info: dict = field(default_factory=dict, init=False, repr=False)
     _packet_audio: Any = field(default=None, init=False, repr=False)
@@ -691,6 +714,8 @@ class NativePlaybackBrowserStreamMuxer:
         self._audio_format = None
         self._announced = False
         self._h264_parameter_sets = b""
+        self._hevc_parameter_sets = b""
+        self._video_codec = ""
         self._audio_codec = ""
 
     def _open_legacy_video(self) -> None:
@@ -712,7 +737,7 @@ class NativePlaybackBrowserStreamMuxer:
                     "-analyzeduration",
                     "0",
                     "-f",
-                    "h264",
+                    self._video_codec or "h264",
                     "-i",
                     f"pipe:{video_read}",
                     "-map",
@@ -771,8 +796,22 @@ class NativePlaybackBrowserStreamMuxer:
         data = _decode_payload(payload)
         info = payload.get("info") or {}
         codec = _codec_name(info)
-        if codec in {"h264", "avc"}:
-            if not self._video_bytes:
+        if codec in {"h264", "avc", "hevc"}:
+            codec = "h264" if codec == "avc" else codec
+            if self._video_codec and self._video_codec != codec:
+                raise NativeMuxError("Camera changed video codec within a playback segment")
+            self._video_codec = codec
+            if codec == "hevc":
+                self._hevc_parameter_sets, picture = _hevc_picture(
+                    self._hevc_parameter_sets, data, started=bool(self._video_bytes),
+                )
+                if picture is None:
+                    return False
+                if not self._video_bytes:
+                    self._emit_record(BROWSER_STREAM_VIDEO_CODEC, 0, _hevc_codec_string(self._hevc_parameter_sets))
+                data = picture
+                info = {**info, "isKeyFrame": _hevc_random_access(data)}
+            elif not self._video_bytes:
                 parameter_sets = _h264_parameter_sets(data)
                 if parameter_sets:
                     self._h264_parameter_sets = _merge_h264_parameter_sets(
@@ -939,7 +978,9 @@ class NativePlaybackBrowserStreamMuxer:
             if type(scale) is not int or not 0 < scale <= 1_000_000:
                 raise NativeMuxError("Native video timestamp scale is invalid")
             if self._packet_video is None:
-                self._packet_video = TimestampedVideoMuxer(data, self._emit_video_chunk)
+                self._packet_video = TimestampedVideoMuxer(
+                    data, self._emit_video_chunk, video_codec=self._video_codec or "h264",
+                )
             self._packet_video.push(data, int(self._video_info.get("timestamp") or 0), scale,
                                     self._video_info.get("isKeyFrame", False))
             self._video_bytes += len(data)
@@ -1121,6 +1162,53 @@ def _h264_nals(payload: bytes) -> tuple[bytes, ...]:
             units.append(payload[start:end])
         offset = end
     return tuple(units)
+
+
+def _hevc_type(nal: bytes) -> int:
+    return (nal[0] >> 1) & 0x3F if len(nal) >= 2 else -1
+
+
+def _hevc_config(current: bytes, payload: bytes) -> bytes:
+    units = {_hevc_type(nal): nal for nal in _h264_nals(current) + _h264_nals(payload)
+             if _hevc_type(nal) in {32, 33, 34}}
+    result = b"".join(b"\x00\x00\x00\x01" + units[kind] for kind in sorted(units))
+    if len(result) > MAX_PACKET_BYTES:
+        raise NativeMuxError("HEVC parameter sets exceed the packet limit")
+    return result
+
+
+def _hevc_random_access(payload: bytes) -> bool:
+    return any(16 <= _hevc_type(nal) <= 21 for nal in _h264_nals(payload))
+
+
+def _hevc_ready(config: bytes, payload: bytes) -> bool:
+    return {_hevc_type(nal) for nal in _h264_nals(config)} == {32, 33, 34} and _hevc_random_access(payload)
+
+
+def _hevc_picture(config: bytes, payload: bytes, *, started: bool) -> tuple[bytes, bytes | None]:
+    updated = _hevc_config(config, payload)
+    if started and updated != config:
+        raise NativeMuxError("Camera changed HEVC decoder configuration within a playback segment")
+    nals = _h264_nals(payload)
+    if not any(0 <= _hevc_type(nal) < 32 for nal in nals):
+        return updated, None
+    if not started and not _hevc_ready(updated, payload):
+        return updated, None
+    picture = b"".join(b"\x00\x00\x00\x01" + nal for nal in nals if _hevc_type(nal) not in {32, 33, 34})
+    return updated, picture if started else updated + picture
+
+
+def _hevc_codec_string(config: bytes) -> bytes:
+    sps = next(nal for nal in _h264_nals(config) if _hevc_type(nal) == 33)
+    rbsp = sps[2:].replace(b"\x00\x00\x03", b"\x00\x00")
+    if len(rbsp) < 13:
+        raise NativeMuxError("HEVC SPS has no profile and level")
+    profile = rbsp[1]
+    space = ("", "A", "B", "C")[profile >> 6]
+    tier = "H" if profile & 32 else "L"
+    compatibility = int(f"{int.from_bytes(rbsp[2:6], 'big'):032b}"[::-1], 2)
+    constraints = "".join(f".{value:02X}" for value in rbsp[6:12].rstrip(b"\x00"))
+    return f"hvc1.{space}{profile & 31}.{compatibility:X}.{tier}{rbsp[12]}{constraints}".encode("ascii")
 
 
 def _h264_metadata_only(payload: bytes) -> bool:

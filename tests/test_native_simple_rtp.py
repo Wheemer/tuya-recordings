@@ -4,6 +4,7 @@ import pytest
 
 from custom_components.tuya_recordings.lib.native_simple_rtp import (
     NativeH264RtpDepacketizer,
+    NativeHevcRtpDepacketizer,
     NativeRtpPacket,
     NativeSimpleMediaParser,
     NativeSimpleRtpError,
@@ -15,6 +16,40 @@ from custom_components.tuya_recordings.lib.native_simple_rtp import (
 
 def test_audio_dispatch_matches_native_jump_table():
     assert SIMPLE_AUDIO_CODECS == {0: 133, 8: 132, 97: 4, 99: 0xFFFE}
+
+
+def test_hevc_aggregation_and_fragmentation_preserve_annex_b_and_camera_time():
+    unpacker = NativeHevcRtpDepacketizer()
+    config = (b"\x40\x01vps", b"\x42\x01sps", b"\x44\x01pps")
+    aggregate = b"\x60\x01" + b"".join(struct.pack(">H", len(nal)) + nal for nal in config)
+    assert unpacker.push(NativeRtpPacket(95, False, 65534, 90000, 1, aggregate),
+                         presentation_timestamp=1790000000000, timestamp_scale=1000) == ()
+    assert unpacker.push(NativeRtpPacket(95, False, 65535, 90000, 1, b"\x62\x01\x93start")) == ()
+    units = unpacker.push(NativeRtpPacket(95, True, 0, 90000, 1, b"\x62\x01\x53end"))
+    assert units == (b"".join(b"\x00\x00\x00\x01" + nal for nal in (*config, b"\x26\x01startend")),)
+    assert unpacker.completed_timestamps == (1790000000000,)
+    assert unpacker.completed_timestamp_scales == (1000,)
+
+
+@pytest.mark.parametrize("malformed", [b"\x60\x01\x00\x09\x40\x01a", b"\x62\x01\x53end"])
+def test_hevc_discards_invalid_units_and_recovers_at_next_frame(malformed):
+    unpacker = NativeHevcRtpDepacketizer()
+    with pytest.raises(NativeSimpleRtpError):
+        unpacker.push(NativeRtpPacket(95, True, 2, 90000, 1, malformed))
+    assert unpacker.push(NativeRtpPacket(95, True, 3, 93000, 1, b"\x26\x01idr")) == (
+        b"\x00\x00\x00\x01\x26\x01idr",
+    )
+
+
+def test_hevc_loss_discards_remainder_and_duplicate_does_not_damage_next_picture():
+    unpacker = NativeHevcRtpDepacketizer()
+    start = NativeRtpPacket(95, False, 1, 90000, 1, b"\x62\x01\x93start")
+    assert unpacker.push(start) == unpacker.push(start) == ()
+    assert unpacker.push(NativeRtpPacket(95, False, 3, 90000, 1, b"\x62\x01\x53end")) == ()
+    assert unpacker.push(NativeRtpPacket(95, True, 4, 90000, 1, b"\x26\x01late")) == ()
+    assert unpacker.push(NativeRtpPacket(95, True, 5, 93000, 1, b"\x26\x01next")) == (
+        b"\x00\x00\x00\x01\x26\x01next",
+    )
 
 
 def test_unmarked_access_unit_keeps_its_own_camera_timestamp():

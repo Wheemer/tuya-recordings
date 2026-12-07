@@ -33,6 +33,7 @@ class NativePlaybackThumbnailExtractor:
     retry_packet_interval: int = 3
     _video: bytearray = field(default_factory=bytearray, init=False, repr=False)
     _video_packets: int = field(default=0, init=False, repr=False)
+    _video_codec: str = field(default="", init=False, repr=False)
     _packets_at_last_attempt: int = field(default=0, init=False, repr=False)
     _attempts: int = field(default=0, init=False, repr=False)
     _saw_key_frame: bool = field(default=False, init=False, repr=False)
@@ -86,8 +87,13 @@ class NativePlaybackThumbnailExtractor:
             self._fail("Native thumbnail extraction requires raw encoded packets")
 
         info = payload.get("info") or {}
-        if _codec_name(info) not in {"h264", "avc"}:
+        codec = _codec_name(info)
+        if codec not in {"h264", "avc", "hevc"}:
             return
+        codec = "h264" if codec == "avc" else codec
+        if self._video_codec and codec != self._video_codec:
+            self._fail("Camera changed video codec during thumbnail extraction")
+        self._video_codec = codec
         packet = _decode_payload(payload)
         if not packet:
             return
@@ -131,7 +137,7 @@ class NativePlaybackThumbnailExtractor:
             "-loglevel",
             "error",
             "-f",
-            "h264",
+            self._video_codec or "h264",
             "-i",
             "pipe:0",
             "-map",

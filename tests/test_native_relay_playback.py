@@ -2652,6 +2652,23 @@ def test_control_and_media_use_directional_aes_records():
     assert parsed.codec_info.codec == 1
 
 
+def test_rtp_pt95_preserves_hevc_identity_into_raw_callback():
+    from custom_components.tuya_recordings.lib.native_relay_media import playback_stream_frame
+
+    playback = session()
+    header = struct.pack("<I5I", 0x00020008, 0, 0, 0, 0, 0)
+    rtp = struct.pack(">BBHII", 0x80, 0x80 | 95, 1, 90000, 1) + b"\x26\x01picture"
+    playback._on_rtp_record(
+        1, encrypt_record(ANSWER_KEY, header + struct.pack("<I", len(rtp)) + rtp), ANSWER_KEY,
+    )
+    raw = playback._media_frames.get_nowait()
+    converted = playback_stream_frame(raw)
+    assert raw.video_codec == "hevc"
+    assert converted.info["codecId"] == 173
+    assert converted.info["isKeyFrame"] is True
+    assert converted.payload == b"\x00\x00\x00\x01\x26\x01picture"
+
+
 def test_rtp_media_stream_id_does_not_filter_playback_video():
     playback = session()
     playback._stream_id = 0x00020008

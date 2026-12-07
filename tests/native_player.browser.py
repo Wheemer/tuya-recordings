@@ -24,6 +24,7 @@ from custom_components.tuya_recordings.lib.native_frames import (
 )
 from custom_components.tuya_recordings.lib.native_mux import (
     BROWSER_STREAM_END,
+    BROWSER_STREAM_VIDEO_CODEC,
     NativePlaybackBrowserStreamMuxer,
     browser_stream_header,
 )
@@ -759,6 +760,60 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                     }"""
                 )
                 page.screenshot(path=str(Path(temporary) / "native-player.png"))
+                gestures = browser.new_page()
+                gestures.goto(f"http://127.0.0.1:{server.server_port}/")
+                hevc = b"hvc1.1.6.L30.90"
+                gestures.route("**/unsupported?*", lambda route: route.fulfill(
+                    body=browser_stream_header(0, 100) + HEADER.pack(BROWSER_STREAM_VIDEO_CODEC, 0, len(hevc)) + hevc,
+                ))
+                gesture_results = gestures.evaluate("""async () => {
+                  const { attachCameraPlayer } = await import('/frontend/camera-player.js');
+                  const video = document.querySelector('video');
+                  const seen = [];
+                  window.MediaSource.isTypeSupported = mime => { seen.push(mime); return false; };
+                  const dispose = attachCameraPlayer(video, {
+                    cached:false, start:100, end:103, duration:3, playback_url:'/unsupported',
+                    stream_transport:'native',
+                  }, async path => path, {autoplay:true});
+                  const target = video.closest('.plyr__video-wrapper');
+                  const wheel = deltaY => target.dispatchEvent(new WheelEvent('wheel', {
+                    ctrlKey:true, deltaY, clientX:300, clientY:150, cancelable:true,
+                  }));
+                  const point = (type, id, x, pointerType = 'touch') => target.dispatchEvent(
+                    new PointerEvent(type, {pointerId:id, pointerType, clientX:x,
+                      clientY:150, button:0, bubbles:true}));
+                  wheel(-150);
+                  const zoomed = video.style.transform;
+                  point('pointerdown', 1, 300, 'mouse');
+                  point('pointermove', 1, 350, 'mouse');
+                  point('pointerup', 1, 350, 'mouse');
+                  const dragged = video.style.transform;
+                  const clickAccepted = target.dispatchEvent(new MouseEvent('click', {cancelable:true}));
+                  wheel(1000);
+                  const reset = video.style.transform === '';
+                  point('pointerdown', 2, 300);
+                  point('pointerdown', 3, 400);
+                  point('pointermove', 3, 460);
+                  point('pointerup', 3, 460);
+                  point('pointerup', 2, 300);
+                  const pinched = video.style.transform.includes('scale(1.6)');
+                  window.fixtureDispose = dispose;
+                  window.fixtureMimes = seen;
+                  return {zoomed:zoomed !== '', dragged:dragged !== zoomed, clickAccepted, reset, pinched};
+                }""")
+                assert gesture_results == {
+                    "zoomed": True, "dragged": True, "clickAccepted": False, "reset": True, "pinched": True,
+                }, gesture_results
+                gestures.wait_for_function(
+                    "() => document.querySelector('[role=status]').textContent.includes('cannot play this HEVC')",
+                    timeout=5000,
+                )
+                assert gestures.evaluate("fixtureMimes") == ['video/mp4; codecs="hvc1.1.6.L30.90"']
+                assert gestures.evaluate("""() => {
+                  const video = document.querySelector('video');
+                  fixtureDispose();
+                  return video.style.transform === '';
+                }""")
                 browser.close()
         finally:
             stall_resume.set()

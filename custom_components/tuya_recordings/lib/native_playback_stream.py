@@ -71,6 +71,7 @@ class NativePlaybackStreamFrame:
     codec_info: NativePlaybackCodecInfo | None
     payload: bytes
     timestamp_scale: int = 0
+    video_codec: str | None = None
 
     @property
     def is_audio(self) -> bool:

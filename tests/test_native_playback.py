@@ -230,7 +230,8 @@ def test_native_playback_event_audit_counts_raw_audio_and_video():
     assert len(events) == 2
 
 
-def test_native_playback_event_audit_counts_g711u_audio():
+@pytest.mark.parametrize("codec_id", [132, 133])
+def test_native_playback_event_audit_counts_numeric_g711_audio(codec_id):
     events = []
     audit = NativePlaybackEventAudit(events.append)
     audit.handle_event(video_packet())
@@ -241,7 +242,7 @@ def test_native_playback_event_audit_counts_g711u_audio():
             {
                 "avChannel": 1,
                 "frameNo": 2,
-                "codecId": 133,
+                "codecId": codec_id,
                 "isKeyFrame": False,
                 "timestamp": 8000,
                 "frameInfoBase64": "",
