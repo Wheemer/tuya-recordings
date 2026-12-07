@@ -346,6 +346,7 @@ class ApkNativeRecordingBackend:
         ) as session:
             start_stream = self._call_required(session, "start_playback_stream", "startPlayBack")
             try:
+                kwargs["native_download"] = True
                 _runner(start_stream, self._muxer_factory, self._stream_muxer_factory).receive_clip(
                     start,
                     end,

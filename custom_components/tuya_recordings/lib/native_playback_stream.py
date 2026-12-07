@@ -81,6 +81,10 @@ class NativePlaybackStreamFrame:
 class NativePlaybackStreamParser:
     """Reassemble the APK's exact-read protocol from arbitrary byte chunks."""
 
+    _header = struct.Struct(">HH7I")
+    _codec_header = struct.Struct(">6H")
+    _timestamp_word_order = (0, 1)
+
     def __init__(self, *, max_payload_bytes: int = PLAYBACK_MAX_PAYLOAD_BYTES) -> None:
         if not 1 <= max_payload_bytes <= 8 * 1024 * 1024:
             raise NativePlaybackStreamError(
@@ -99,7 +103,7 @@ class NativePlaybackStreamParser:
         self._buffer.extend(data)
         frames: list[NativePlaybackStreamFrame] = []
         while len(self._buffer) >= PLAYBACK_HEADER_BYTES:
-            header = struct.unpack_from(">HH7I", self._buffer)
+            header = self._header.unpack_from(self._buffer)
             frame_type, info_flag, payload_length, *fields = header
             if payload_length > self._max_payload_bytes:
                 self._buffer.clear()
@@ -115,7 +119,7 @@ class NativePlaybackStreamParser:
             if info_size:
                 raw_info = bytes(self._buffer[offset : offset + info_size])
                 codec_info = NativePlaybackCodecInfo(
-                    *struct.unpack_from(">6H", raw_info), raw=raw_info
+                    *self._codec_header.unpack_from(raw_info), raw=raw_info
                 )
                 offset += info_size
             payload = bytes(self._buffer[offset:total])
@@ -125,8 +129,8 @@ class NativePlaybackStreamParser:
                     frame_type=frame_type,
                     has_codec_info=bool(info_flag),
                     payload_length=payload_length,
-                    field_8=fields[0],
-                    field_12=fields[1],
+                    field_8=fields[self._timestamp_word_order[0]],
+                    field_12=fields[self._timestamp_word_order[1]],
                     field_16=fields[2],
                     field_20=fields[3],
                     field_24=fields[4],
@@ -145,6 +149,25 @@ class NativePlaybackStreamParser:
             raise NativePlaybackStreamError(
                 f"Native playback stream ended with {remaining} incomplete bytes"
             )
+
+
+class NativeDownloadStreamParser(NativePlaybackStreamParser):
+    """Frame the SDK download channel and admit only the active task."""
+
+    # ThingDownloadModule reads a native uint64 timestamp at byte 8 and
+    # compares the high word of the request ID at byte 24 to its task ID.
+    _header = struct.Struct("<HH7I")
+    _codec_header = struct.Struct("<6H")
+    _timestamp_word_order = (1, 0)
+
+    def __init__(self, task_id: int, *, max_payload_bytes: int = PLAYBACK_MAX_PAYLOAD_BYTES) -> None:
+        super().__init__(max_payload_bytes=max_payload_bytes)
+        if not 0 <= task_id <= 0xFFFF:
+            raise NativePlaybackStreamError("Native download task ID must fit in 16 bits")
+        self._task_id = task_id
+
+    def feed(self, data: bytes) -> list[NativePlaybackStreamFrame]:
+        return [frame for frame in super().feed(data) if frame.field_24 >> 16 == self._task_id]
 
 
 def _lookup(index: int, values: tuple[int, ...], default: int) -> int:

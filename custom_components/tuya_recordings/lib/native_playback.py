@@ -187,6 +187,7 @@ def native_playback_request(start: int, end: int, **kwargs: Any) -> NativePlayba
         media_format=NativeMediaFormat.RAW_PACKETS,
         catalog_day=kwargs.get("catalog_day"),
         encryption_uuid=str(kwargs.get("encryption_uuid") or ""),
+        native_download=bool(kwargs.get("native_download", False)),
     ).validate()
 
 

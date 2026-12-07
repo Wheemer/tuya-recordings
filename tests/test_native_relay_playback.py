@@ -102,6 +102,22 @@ async def test_month_query_reports_actual_invalid_reply_size_and_transport(monke
 
 
 @pytest.mark.asyncio
+async def test_download_version_comes_from_native_control_reply():
+    playback = session()
+    assert playback.download_device_version is None
+
+    def control(high, low, payload):
+        plain = struct.pack("<IIIHHI", 0x12345678, 0, 1, high, low, len(payload)) + payload
+        playback._on_control_record(encrypt_record(ANSWER_KEY, plain), ANSWER_KEY)
+
+    control(21, 0, bytes.fromhex("02000100"))
+    control(10, 0, bytes.fromhex("020001"))
+    assert playback.download_device_version is None
+    control(10, 0, bytes.fromhex("02000100"))
+    assert playback.download_device_version == (1, 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("command", [(7, 0), (7, 21), (100, 20)])
 async def test_completion_drains_media_and_ignores_other_tasks(command):
     playback = session()

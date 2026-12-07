@@ -101,7 +101,7 @@ THUMBNAIL_CAMERA_FAILURE_COOLDOWN = 5 * 60
 THUMBNAIL_FAILURE_CACHE_LIMIT = 1024
 MEDIA_FAILURE_CACHE_VERSION = 2
 MEDIA_FAILURE_COOLDOWN = 15 * 60
-MEDIA_MAX_ATTEMPTS_PER_CAMERA = 1  # Consecutive failures, not successful downloads.
+MEDIA_MAX_ATTEMPTS_PER_CAMERA = 1  # Failures that stop the camera's pass.
 MEDIA_SYNC_INTER_ATTEMPT_DELAY = 0.5
 MEDIA_SYNC_MIN_CLIP_AGE = 2 * 60
 MEDIA_SYNC_CAMERA_PASS_TIMEOUT = 2 * 60
@@ -1593,11 +1593,20 @@ class TuyaRecordingsClient:
             # Catalog failures must not consume the transfer's time allowance.
             deadline = Deadline(MEDIA_SYNC_CAMERA_PASS_TIMEOUT)
             operation_deadline = deadline
+
+            def download_order(item: tuple[str, dict]) -> tuple[bool, float, int]:
+                dev_id, clip = item
+                start, end = int(clip["start"]), int(clip["end"])
+                failed_at = self._media_failures.get((dev_id, start, end))
+                # Keep fresh work newest first. Retry failed clips after other work,
+                # least recently attempted first, without adding attempts per pass.
+                return failed_at is not None, failed_at or 0.0, -start
+
             clips = sorted(
                 [(str(camera["devId"]), clip) for camera in index.get("cameras", []) if camera.get("devId")
                  for clip in camera.get("clips", [])
                  if int(clip.get("start") or 0) > 0 and int(clip.get("end") or 0) > int(clip.get("start") or 0)],
-                key=lambda item: int(item[1]["start"]), reverse=True,
+                key=download_order,
             )
             windows = [value for value in (self.media_sync_hours, self.media_retention_hours) if value > 0]
             cutoff = time.time() - min(windows) * 3600 if windows else None
@@ -1611,6 +1620,7 @@ class TuyaRecordingsClient:
             newest_sync_end = int(time.time()) - MEDIA_SYNC_MIN_CLIP_AGE
             attempts: dict[str, int] = {}
             failed_cameras: set[str] = set()
+            skipped_stalls: set[str] = set()
             busy_cameras: set[str] = set()
             for position, (dev_id, clip) in enumerate(clips, start=1):
                 check_cancelled()
@@ -1682,14 +1692,27 @@ class TuyaRecordingsClient:
                         defer_camera(dev_id, unavailable)
                         LOGGER.info("Media Sync deferred unavailable camera %s reason=%s", dev_id, unavailable)
                         continue
-                    attempts[dev_id] = attempts.get(dev_id, 0) + 1
                     self._media_failures[key] = time.time()
                     failures_changed = True
                     result["failed"] += 1
+                    if dev_id not in skipped_stalls and _recording_media_stalled(exc):
+                        skipped_stalls.add(dev_id)
+                        attempts.setdefault(dev_id, 0)
+                        self._set_media_sync_status("running", last_error=str(exc))
+                        LOGGER.warning(
+                            "Media Sync skipped stalled clip %s-%s for %s; continuing within the current pass: %s",
+                            start, end, dev_id, exc,
+                        )
+                        continue
+                    attempts[dev_id] = attempts.get(dev_id, 0) + 1
                     failed_cameras.add(dev_id)
                     result["failed_cameras"] = sorted(failed_cameras)
                     self._set_media_sync_status("running", last_error=str(exc), failed_cameras=result["failed_cameras"])
-                    LOGGER.warning("Media Sync skipped remaining recordings for %s after failure %s-%s; continuing other cameras: %s", dev_id, start, end, exc)
+                    LOGGER.warning(
+                        "Media Sync stopped this pass for %s after clip %s-%s failed; "
+                        "other clips will take priority over retrying it next pass: %s",
+                        dev_id, start, end, exc,
+                    )
                     continue
                 self._media_failures.pop(key, None)
                 failures_changed = True
@@ -2261,6 +2284,19 @@ def _parse_datetime(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _recording_media_stalled(error: BaseException) -> bool:
+    from .lib.native_relay_runtime import NativeRecordingMediaStall
+
+    seen = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, NativeRecordingMediaStall):
+            return True
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return False
 
 
 def _camera_unavailable_status(error: BaseException) -> str:
