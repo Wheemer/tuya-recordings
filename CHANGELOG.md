@@ -1,5 +1,11 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-1 (2026-12-07)
+
+- Add native HEVC (H.265) SD playback, Media Sync remuxing, and thumbnail extraction. Timeline playback needs a browser that supports the recording's HEVC profile. Uncached HEVC with reordered frames and no decode timestamps is not supported yet.
+- Count G.711 A-law audio during recording validation. Media Sync can now save a completed video-only recording without requiring an audio track.
+- Pinch or Ctrl/Cmd-scroll to zoom the video, then drag to pan without moving the recording timeline.
+
 ## Tuya Recordings v0.4.16 (2026-12-03)
 
 - Scrub across midnight on one continuous timeline. Keep the selected camera, date, zoom, and playback position on reload, and restore whether playback was playing or paused.
