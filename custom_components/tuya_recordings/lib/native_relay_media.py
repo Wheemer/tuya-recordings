@@ -17,6 +17,7 @@ NATIVE_CODEC_PCM_S16LE = 0xFFFE
 FFMPEG_CODEC_H264 = 27
 FFMPEG_CODEC_HEVC = 173
 FFMPEG_CODEC_AAC = 86018
+FFMPEG_CODEC_OPUS = 86076
 
 
 class NativeRelayMediaError(ValueError):
@@ -40,12 +41,13 @@ def playback_stream_frame(frame: NativePlaybackStreamFrame) -> NativePlaybackFra
             NATIVE_CODEC_G711U,
             NATIVE_CODEC_G711A,
             FFMPEG_CODEC_AAC,
+            FFMPEG_CODEC_OPUS,
             NATIVE_CODEC_PCM_S16LE,
         } and not _is_adts(frame.payload):
             raise NativeRelayMediaError(
                 f"Native audio codec {codec_id} requires transcoding"
             )
-        sample_rate = codec_info.sample_rate
+        sample_rate = 48000 if codec_id == FFMPEG_CODEC_OPUS else codec_info.sample_rate
         channels = codec_info.channels
         if channels <= 0:
             raise NativeRelayMediaError("Native AAC channel count is unavailable")

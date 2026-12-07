@@ -44,18 +44,17 @@ class NativeSimpleMediaPacket:
 
 # ThingRTPUnpackerDispatcher::CreateRtpUnpacker @0x1b8394.
 # These are SDK payload assignments, not universal RTP dynamic assignments.
-SIMPLE_AUDIO_CODECS = {0: 133, 8: 132, 97: 4, 99: 0xFFFE}
+SIMPLE_AUDIO_CODECS = {0: 133, 8: 132, 97: 4, 99: 0xFFFE, 111: 86076}
 
 
 def simple_audio_payload(packet: NativeRtpPacket) -> bytes:
     """Strip the SDK AAC AU header while retaining encoded audio bytes."""
     if packet.payload_type != 97:
         return packet.payload
-    if len(packet.payload) < 4 or packet.payload[:2] != b"\x00\x10":
-        raise NativeSimpleRtpError("Native AAC RTP AU header is invalid")
-    size = int.from_bytes(packet.payload[2:4], "big") >> 3
-    if size != len(packet.payload) - 4:
-        raise NativeSimpleRtpError("Native AAC RTP AU size is invalid")
+    # ParseRtpPackageAAC copies from RTP offset 16 and derives the ADTS
+    # length from the outer packet size, not from the four prefix bytes.
+    if not 4 < len(packet.payload) <= 8191 - 7 + 4:
+        raise NativeSimpleRtpError("Native AAC RTP payload does not fit one ADTS frame")
     return packet.payload[4:]
 
 

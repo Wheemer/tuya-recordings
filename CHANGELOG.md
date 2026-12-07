@@ -1,5 +1,11 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-2 (2026-12-07)
+
+- Play and cache SD recordings with Opus audio without transcoding. Browser playback requires Opus-in-MP4 support.
+- Read AAC packets using the same fixed prefix and packet length as the Tuya app, while rejecting empty and oversized frames.
+- Keep genuinely video-only recordings eligible for Media Sync, but reject downloads when audio records arrived and none could be used. Include the camera's audio-open reply status in debug logs when available.
+
 ## Tuya Recordings v0.4.17-1 (2026-12-07)
 
 - Add native HEVC (H.265) SD playback, Media Sync remuxing, and thumbnail extraction. Timeline playback needs a browser that supports the recording's HEVC profile. Uncached HEVC with reordered frames and no decode timestamps is not supported yet.

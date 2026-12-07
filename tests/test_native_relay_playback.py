@@ -2785,12 +2785,12 @@ def test_rtp_audio_retains_camera_sample_rate_and_channels():
     assert frame.codec_info.channels == 2
 
 
-@pytest.mark.parametrize("payload_type,codec", [(0, 133), (8, 132), (97, 4)])
+@pytest.mark.parametrize("payload_type,codec", [(0, 133), (8, 132), (97, 4), (111, 86076)])
 def test_rtp_audio_uses_native_codec_dispatch(payload_type, codec):
     playback = session()
     header = struct.pack("<I5I", 0x00010005, 0, 0, 0, 0, 0)
     payload = b"audio"
-    wire_payload = b"\x00\x10" + (len(payload) << 3).to_bytes(2, "big") + payload if payload_type == 97 else payload
+    wire_payload = bytes(4) + payload if payload_type == 97 else payload
     rtp = struct.pack(">BBHII", 0x80, payload_type, 7, 8000, 1) + wire_payload
     playback._on_rtp_record(2, encrypt_record(ANSWER_KEY,
         header + struct.pack("<I", len(rtp)) + rtp), ANSWER_KEY)

@@ -100,8 +100,8 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
     assert playback.stop_count == 1
 
 
-@pytest.mark.parametrize("with_audio", [False, True])
-def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_path, monkeypatch, with_audio):
+@pytest.mark.parametrize("with_audio, dropped_audio", [(False, False), (True, False), (False, True)])
+def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_path, monkeypatch, with_audio, dropped_audio):
     import subprocess
     from types import SimpleNamespace
     import av
@@ -132,6 +132,7 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
 
     class Download(Playback):
         transport_diagnostics = "fixture-LAN"
+        audio_records_received = int(dropped_audio)
 
         async def start(self, **kwargs):
             self.start_calls.append(kwargs)
@@ -176,6 +177,11 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(tmp_pat
     })
     monkeypatch.setattr(client, "cleanup_cached_media", lambda *args: {})
     result = client.sync_recordings()
+    if dropped_audio:
+        assert result["downloaded"] == 0 and result["failed"] == 1
+        assert not client.clip_path("camera", 11800, 11801).exists()
+        assert playback.stop_count == 1
+        return
     assert result["downloaded"] == 2 and result["failed"] == 0
     assert len(playback.start_calls) == playback.stop_count == 2
     for start in (10000, 11800):

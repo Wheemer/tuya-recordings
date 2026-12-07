@@ -25,7 +25,7 @@ from .native_frames import (
 )
 from .native_packet_cache import (
     MAX_PACKET_BYTES, PACKET_HEADER, NativePresentationClock, TimestampedVideoMuxer,
-    TimestampedAacMuxer, mux_camera_packets,
+    TimestampedAacMuxer, TimestampedOpusMuxer, mux_camera_packets, opus_duration,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,6 +92,7 @@ BROWSER_STREAM_AUDIO_AAC_MP4 = 7
 BROWSER_STREAM_VIDEO_FORMAT = 8
 BROWSER_STREAM_CAMERA_CLOCK = 9
 BROWSER_STREAM_VIDEO_CODEC = 10
+BROWSER_STREAM_AUDIO_OPUS_MP4 = 11
 _BROWSER_STREAM_HEADER = struct.Struct(">BQI")
 _BROWSER_STREAM_SEGMENT = struct.Struct(">IQ")
 _BROWSER_STREAM_AUDIO_FORMAT = struct.Struct(">IB")
@@ -284,7 +285,7 @@ class NativePlaybackMuxer:
             self._video_bytes += len(data)
             self._record_packet(1, data, {**info, "isKeyFrame": keyframe})
             return
-        if codec in {"aac", "mpeg4-generic", "pcm_s16le", "g711u", "g711a"}:
+        if codec in {"aac", "mpeg4-generic", "pcm_s16le", "g711u", "g711a", "opus"}:
             if self._video_bytes == 0:
                 # WriteAudioFrame also waits for the recorder's video-ready flag.
                 return
@@ -344,6 +345,8 @@ def _codec_name(info: dict[str, Any]) -> str:
         return "h264"
     if codec == 173:
         return "hevc"
+    if codec == 86076:
+        return "opus"
     if codec in {4, 86018}:
         return "aac"
     if codec == 133:
@@ -860,6 +863,21 @@ class NativePlaybackBrowserStreamMuxer:
         self._audio_codec = codec
         if "timestampScale" in info:
             info = _presentation_info(self._clock, 2, data, info)
+        if codec == "opus":
+            self._emit_audio_format(info)
+            scale = info.get("timestampScale")
+            if type(scale) is not int or not 0 < scale <= 1_000_000 or info.get("channels") not in {1, 2}:
+                raise NativeMuxError("Native Opus format is invalid")
+            if self._packet_audio is None:
+                self._first_audio_timestamp = int(info.get("timestamp") or 0)
+                self._packet_audio = TimestampedOpusMuxer(
+                    info["channels"], lambda chunk: self._emit_record(
+                        BROWSER_STREAM_AUDIO_OPUS_MP4, self._first_audio_timestamp, chunk,
+                    ),
+                )
+            self._packet_audio.push(data, int(info.get("timestamp") or 0), scale, True)
+            self._audio_bytes += len(data)
+            return
         if codec in {"aac", "mpeg4-generic"}:
             self._emit_audio_format(info)
             data = _aac_with_adts(data, info)
@@ -1127,7 +1145,9 @@ def _presentation_info(clock, kind, data, info):
         rate, channels = info.get("sampleRate"), info.get("channels")
         if type(rate) is not int or rate <= 0 or type(channels) is not int or channels <= 0:
             raise NativeMuxError("Native audio presentation clock requires a valid sample format")
-        if codec in {"aac", "mpeg4-generic"}:
+        if codec == "opus":
+            duration = opus_duration(data)
+        elif codec in {"aac", "mpeg4-generic"}:
             duration = Fraction(1024, rate)
         else:
             width = 2 if codec == "pcm_s16le" else 1

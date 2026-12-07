@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import argparse
 import base64
 import struct
@@ -95,7 +96,20 @@ def native_browser_stream(path: Path, audio_codec: str = "pcm_s16le") -> bytes:
                 "frameInfoBase64": "",
                 },
             ))
-        muxer.handle_event(event(
+        if audio_codec == "opus":
+            ogg = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                "-t", "3", "-c:a", "libopus", "-f", "ogg", "pipe:1",
+            ], timeout=15)
+            with av.open(io.BytesIO(ogg)) as source:
+                for index, packet in enumerate(packet for packet in source.demux(audio=0) if packet.size):
+                    muxer.handle_event(event(NativePlaybackFrameType.MEDIA_CODEC, bytes(packet), {
+                        "avChannel": 1, "frameNo": index, "codecId": 86076,
+                        "isKeyFrame": False, "timestamp": 90000 + index * 1800,
+                        "timestampScale": 90000, "frameInfoBase64": "", "sampleRate": 48000, "channels": 1,
+                    }))
+        else:
+            muxer.handle_event(event(
             NativePlaybackFrameType.MEDIA_CODEC,
             audio_payload,
             {
@@ -112,6 +126,7 @@ def native_browser_stream(path: Path, audio_codec: str = "pcm_s16le") -> bytes:
             },
         ))
     return b"".join(chunks)
+
 
 def record(kind: int, timestamp: int, payload: bytes = b"") -> bytes:
     return HEADER.pack(kind, timestamp, len(payload)) + payload
@@ -814,6 +829,32 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                   fixtureDispose();
                   return video.style.transform === '';
                 }""")
+                if audio_codec == "pcm_s16le":
+                    opus_stream = native_browser_stream(Path(temporary) / "opus-fixture.h264", "opus")
+                    opus_page = browser.new_page()
+                    opus_page.route("**/opus-stream?*", lambda route: route.fulfill(body=opus_stream))
+                    opus_page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    opus_page.evaluate("""async () => {
+                      const {attachCameraPlayer} = await import('/frontend/camera-player.js');
+                      const original = AudioContext.prototype.createMediaElementSource;
+                      AudioContext.prototype.createMediaElementSource = function(element) {
+                        const node = original.call(this, element);
+                        window.opusAnalyser = this.createAnalyser();
+                        node.connect(window.opusAnalyser);
+                        return node;
+                      };
+                      window.opusDispose = attachCameraPlayer(document.querySelector('video'), {
+                        start:100, end:103, duration:3, playback_url:'/opus-stream',
+                        stream_transport:'native', cached:false,
+                      }, async path => path, {autoplay:true});
+                    }""")
+                    opus_page.wait_for_function("""() => {
+                      if (!window.opusAnalyser || document.querySelector('video').currentTime < 0.1) return false;
+                      const waveform = new Float32Array(window.opusAnalyser.fftSize);
+                      window.opusAnalyser.getFloatTimeDomainData(waveform);
+                      return waveform.some(value => Math.abs(value) > 0.001);
+                    }""", timeout=10000)
+                    opus_page.evaluate("window.opusDispose()")
                 browser.close()
         finally:
             stall_resume.set()

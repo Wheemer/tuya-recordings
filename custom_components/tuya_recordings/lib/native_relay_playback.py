@@ -275,6 +275,7 @@ class NativeRelayPlaybackSession:
         self._media_stream_packets: dict[int, int] = {}
         self._h264 = NativeH264RtpDepacketizer()
         self._hevc = NativeHevcRtpDepacketizer()
+        self.audio_records_received = 0
         self._video_frame_number = 0
         self._audio_frame_number = 0
         self._rtp_header_trace_count = 0
@@ -1684,6 +1685,7 @@ class NativeRelayPlaybackSession:
     def _reset_media_state(self) -> None:
         """Discard every decoder-bound state before a new playback stream."""
         self._rtp_header_trace_count = 0
+        self.audio_records_received = 0
         self._media_frames = asyncio.Queue(maxsize=_MEDIA_QUEUE_LIMIT)
         self._playback_complete = asyncio.Event()
         self._parser = NativePlaybackStreamParser()
@@ -2004,9 +2006,9 @@ class NativeRelayPlaybackSession:
             ):
                 self._playback_complete.set()
             if command.control == 1 and (command.high_command, command.low_command) in {
-                (7, 0), (7, 6), (7, 21), (100, 20),
+                (7, 0), (7, 4), (7, 6), (7, 21), (100, 20),
             }:
-                if command.low_command in (0, 6, 20, 21):
+                if command.low_command in (0, 4, 6, 20, 21):
                     fields = (
                         f"command={classified},request={command.request_id},"
                         f"task={command.request_id >> 16},bytes={len(command.payload)}"
@@ -2029,7 +2031,7 @@ class NativeRelayPlaybackSession:
                         _LOGGER.debug("Native SD playback response: %s", fields)
                     self._playback_response_details.append(fields)
                     del self._playback_response_details[:-8]
-                if command.low_command in (0, 20, 21) and self._stream_id is not None:
+                if command.low_command in (0, 4, 20, 21) and self._stream_id is not None:
                     if command.request_id >> 16 == self._stream_id >> 16:
                         status = (
                             int.from_bytes(command.payload[4:8], "little", signed=True)
@@ -2069,6 +2071,8 @@ class NativeRelayPlaybackSession:
         self, conversation: int, record: bytes, receive_key: bytes
     ) -> None:
         """Decode type-4 exact-read framing and account for its RTP payloads."""
+        if conversation == _AUDIO_CONVERSATION:
+            self.audio_records_received += 1
         try:
             plaintext = decrypt_record(receive_key, record)
             packets = self._rtp_parsers[conversation].feed(plaintext)
@@ -2156,7 +2160,10 @@ class NativeRelayPlaybackSession:
                             raw=b"",
                         ),
                         payload=audio_payload,
-                        timestamp_scale=1000 if packet.camera_timestamp else (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000)[sample_rate],
+                        timestamp_scale=1000 if packet.camera_timestamp else (
+                            48000 if rtp.payload_type == 111 else
+                            (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000)[sample_rate]
+                        ),
                     ),
                     "media",
                 )
