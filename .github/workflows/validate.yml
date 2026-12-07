@@ -11,27 +11,25 @@ permissions:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    container:
+      # Keep Chromium and its system libraries aligned with requirements-test.txt.
+      image: mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+      options: --ipc=host
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
-          cache: pip
-          cache-dependency-path: requirements-test.txt
       - name: Install Python test dependencies
         timeout-minutes: 3
         run: python -m pip install --timeout 20 -r requirements-test.txt
-      - name: Install Chromium system dependencies
-        timeout-minutes: 6
-        run: python -m playwright install-deps chromium
       - name: Install system FFmpeg
         timeout-minutes: 6
-        run: sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install --yes --no-install-recommends ffmpeg
-      - name: Download Chromium
-        timeout-minutes: 2
-        run: python -m playwright install chromium
+        run: |
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install --yes --no-install-recommends ffmpeg
       - name: Validate pinned frontend bundles
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
