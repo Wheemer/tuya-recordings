@@ -276,6 +276,11 @@ class NativeCameraSessionConfig:
         return bool(self.local_storage & (33554432 | 268435456))
 
     @property
+    def native_download_supported(self) -> bool:
+        """Match both playback panels' isSupportDownload capability check."""
+        return bool(self.local_storage & 2)
+
+    @property
     def playback_mode_supported(self) -> bool:
         """Whether Smart Life uses fragment-list timeline playback."""
         return bool(self.local_storage & 128)

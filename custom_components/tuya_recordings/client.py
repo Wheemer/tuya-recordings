@@ -2109,6 +2109,13 @@ class TuyaRecordingsClient:
                 if device.get("devId") in updates[CONF_DEVICE_INVENTORY]
                 and type(device.get("online")) is bool
             }}
+            for identity in devices:
+                LOGGER.info(
+                    "Tuya Recordings camera identity dev=%s camera_name=%r product_id=%r "
+                    "category=%r mqtt_pv=%s",
+                    identity["devId"], identity.get("name"), identity.get("productId"),
+                    identity.get("category"), protocols.get(identity["devId"], "unknown"),
+                )
             for dev_id, wake in updates[CONF_DEVICE_WAKE_CAPABILITIES].items():
                 LOGGER.info(
                     "Tuya Recordings refreshed SD wake metadata request_id=%s dev=%s mqtt_pv=%s "

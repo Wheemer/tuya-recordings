@@ -102,7 +102,7 @@ async def test_month_query_reports_actual_invalid_reply_size_and_transport(monke
 
 
 @pytest.mark.asyncio
-async def test_download_version_comes_from_native_control_reply():
+async def test_download_version_comes_from_native_control_reply(caplog):
     playback = session()
     assert playback.download_device_version is None
 
@@ -113,8 +113,47 @@ async def test_download_version_comes_from_native_control_reply():
     control(21, 0, bytes.fromhex("02000100"))
     control(10, 0, bytes.fromhex("020001"))
     assert playback.download_device_version is None
-    control(10, 0, bytes.fromhex("02000100"))
+    with caplog.at_level("DEBUG"):
+        control(10, 0, bytes.fromhex("02000100"))
     assert playback.download_device_version == (1, 2)
+    assert "version=(1, 2) new_download_supported=True" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [(11, 0), (100, 8), (100, 16)])
+@pytest.mark.parametrize("size", [12, 44])
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_download_reply_records_setup_and_fails_explicit_rejection(route, size, rejected):
+    playback = session()
+    playback._ended = asyncio.get_running_loop().create_future()
+    playback._download_route = route
+    playback._stream_id = 0x20001
+    result = 2 if rejected else 3 if route == (11, 0) else 1
+    payload = (struct.pack("<11I", 0, 4, 15, 1920, 1080, 133, 0, 0, 0, 0, result)
+               if size == 44 else struct.pack("<3I", 0, 0, result))
+
+    def reply(request_id):
+        plain = struct.pack("<IIIHHI", 0x12345678, request_id, 1, *route, len(payload)) + payload
+        playback._on_control_record(encrypt_record(ANSWER_KEY, plain), ANSWER_KEY)
+
+    reply(0x30001)
+    assert not playback._ended.done() and not playback._download_response_details
+    reply(0x20001)
+    assert playback._ended.done() is rejected
+    details = playback._download_response_details[0]
+    assert f"result={result}" in details
+    assert f"bytes={size}" in details
+    assert ("video_setup=(4, 15, 1920, 1080)" in details) == (size == 44)
+    assert "download=(" in playback.transport_diagnostics
+    assert "receiver=(not_open)" in playback.transport_diagnostics
+    assert "complete=False" in playback.transport_diagnostics
+    if rejected:
+        with pytest.raises(NativeRelayPlaybackError, match="Camera rejected native SD download"):
+            await playback._receive_or_transport_failure(playback._control_messages)
+    else:
+        for _ in range(10):
+            reply(0x20001)
+        assert len(playback._download_response_details) == 8
 
 
 @pytest.mark.asyncio

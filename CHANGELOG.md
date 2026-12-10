@@ -1,5 +1,11 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-7 (2026-12-10)
+
+- Respect the camera's advertised native-download capability when selecting Media Sync's transfer method. Retain SD-playback recording for cameras without that capability, rather than forcing a dedicated download command.
+- Handle explicit native download rejection replies immediately instead of waiting for a media timeout.
+- Improve diagnostics for camera identity, negotiated download version, command selection, setup replies, incoming download data, and completion.
+
 ## Tuya Recordings v0.4.17-6 (2026-12-10)
 
 - Start automatic Media Sync 30 seconds after integration setup instead of five minutes. Keep the recurring 15-minute interval and camera safety limits unchanged.
