@@ -26,11 +26,13 @@ def test_cache_timer_joins_bounded_backfill_before_downloads(monkeypatch):
     entry = SimpleNamespace(entry_id="entry")
     hass = SimpleNamespace(data={DOMAIN: {"entry": {"client": client}}})
     callbacks = []
+    startup = []
     calls = []
     monkeypatch.setattr(integration, "_client_recording_backend_available", lambda client: True)
     monkeypatch.setattr(integration, "async_track_time_interval",
                         lambda hass, callback, interval: callbacks.append(callback) or (lambda: None))
-    monkeypatch.setattr(integration, "async_call_later", lambda *args: lambda: None)
+    monkeypatch.setattr(integration, "async_call_later",
+                        lambda hass, delay, callback: startup.append((delay, callback)) or (lambda: None))
 
     async def catalog(hass, entry_id, reason, *, wait):
         assert wait is True
@@ -47,6 +49,11 @@ def test_cache_timer_joins_bounded_backfill_before_downloads(monkeypatch):
     monkeypatch.setattr(integration, "_async_request_camera_work", transfer)
     integration._async_schedule_media_sync(hass, entry)
     assert len(callbacks) == 1
+    assert startup == [(30, callbacks[0])]
+    assert integration.MEDIA_SYNC_INTERVAL.total_seconds() == 15 * 60
+    asyncio.run(startup[0][1](None))
+    assert calls == ["catalog", "catalog_done", "transfer"]
+    calls.clear()
     asyncio.run(callbacks[0](None))
     assert calls == ["catalog", "catalog_done", "transfer"]
 
