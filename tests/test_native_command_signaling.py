@@ -521,6 +521,8 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
             class UnavailableLan:
                 diagnostics = "fixture unavailable before query"
                 def __init__(self, **kwargs): pass
+                def configure_offer_metadata(self, **kwargs): pass
+                async def async_send_offer(self, *args): pass
                 async def async_connect(self):
                     if not lan_after_wake or "wake" not in events:
                         raise playback.NativeLanUnavailableError("fixture sleeping LAN")
@@ -1098,7 +1100,7 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
         assert session._command is None and session._command_task is None
         if lan_key_reconnect:
             assert len(opened) == len(closed) == 1
-            assert writes == [3, 5, 7]
+            assert writes == [3, 5, 7, 32]
 
 
 @pytest.mark.asyncio
