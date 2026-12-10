@@ -32,6 +32,26 @@ def test_download_frames_use_little_endian_and_reject_stale_tasks():
     assert (video.payload, audio.payload) == (b"video", b"audio")
     assert (video.field_8, video.field_12) == (1, 2)
     assert audio.is_audio and audio.codec_info.sample_rate == 48000
+    assert parser.bytes_received == len(sequence)
+    assert parser.stale_frames == 1
+    assert parser.video_frames == parser.audio_frames == 1
+    assert parser.buffered_bytes == parser.framing_errors == 0
+    assert "stale_tasks=1" in parser.diagnostics
+    assert "encoded" not in parser.diagnostics
+
+
+def test_download_diagnostics_distinguish_silence_partial_and_invalid_records():
+    parser = NativeDownloadStreamParser(7)
+    assert "records=0, bytes=0" in parser.diagnostics
+    assert parser.feed(b"abc") == []
+    assert "buffered=3" in parser.diagnostics
+    malformed = struct.pack("<HH7I", 1, 0, PLAYBACK_MAX_PAYLOAD_BYTES + 1, *([0] * 6))
+    parser = NativeDownloadStreamParser(7)
+    with pytest.raises(NativePlaybackStreamError):
+        parser.feed(malformed)
+    assert parser.framing_errors == 1
+    assert parser.bytes_received == len(malformed)
+    assert parser.buffered_bytes == 0
 
 
 def frame(payload=b"encoded", *, frame_type=1, info=None, fields=(2, 3, 4, 5, 6, 7)):

@@ -261,6 +261,7 @@ class NativeRelayPlaybackSession:
         self._playback_complete = asyncio.Event()
         self.download_device_version: tuple[int, int] | None = None
         self._download_route: tuple[int, int] | None = None
+        self._download_response_details: list[str] = []
         self._download_parser: NativeDownloadStreamParser | None = None
         self._download_ready = asyncio.Event()
         self.download_audio_info: NativePlaybackCodecInfo | None = None
@@ -395,6 +396,10 @@ class NativeRelayPlaybackSession:
             f"lan={self._lan_status}, offer={self._offer_status}, "
             "offer_delivery=unconfirmed, "
             f"answer={self._answer_status}, "
+            f"download=(version={self.download_device_version}, route={self._download_route}, "
+            f"ready={self._download_ready.is_set()}, complete={self._playback_complete.is_set()}, "
+            f"receiver=({self._download_parser.diagnostics if self._download_parser else 'not_open'}), "
+            f"replies={self._download_response_details or 'none'}), "
             f"auxiliary_lan_offer_sent={self._auxiliary_lan_offer_sent}, "
             f"offer_retries={self._offer_retries}, "
             f"http_initialized={self._http_initialized}, phase={self._connect_phase}, "
@@ -1659,14 +1664,16 @@ class NativeRelayPlaybackSession:
         self._reset_media_state()
         self._stream_id = stream_id
         self._download_route = route
+        self._download_response_details.clear()
         self._download_ready = asyncio.Event()
         self.download_audio_info = None
         self._download_parser = NativeDownloadStreamParser(stream_id >> 16)
         self._session.conversation(3).set_message_handler(self._on_download_record)
         self._playback_started = True
         _LOGGER.debug(
-            "Native SD download started: command=%s/%s task=%s start=%s end=%s",
-            *route, stream_id >> 16, start, end,
+            "Native SD download started: command=%s/%s task=%s start=%s end=%s "
+            "device_version=%s encrypted=%s reliable_channel=3",
+            *route, stream_id >> 16, start, end, self.download_device_version, extended,
         )
         self._send_control(command)
         try:
@@ -2088,6 +2095,28 @@ class NativeRelayPlaybackSession:
         for command in commands:
             classified = f"{command.high_command}/{command.low_command}"
             if self._download_route is not None and self._stream_id is not None and command.control == 1:
+                if ((command.high_command, command.low_command) == self._download_route
+                        and command.request_id == self._stream_id):
+                    result = None
+                    fields = f"command={classified},bytes={len(command.payload)}"
+                    if len(command.payload) == 44:
+                        values = struct.unpack("<11I", command.payload)
+                        result = values[10]
+                        fields += (f",channel={values[0]},video_setup={values[1:5]},"
+                                   f"audio_setup={values[5:9]},operation={values[9]},result={result}")
+                    elif len(command.payload) == 12:
+                        channel, operation, result = struct.unpack("<3I", command.payload)
+                        fields += f",channel={channel},operation={operation},result={result}"
+                    if len(self._download_response_details) < 8:
+                        _LOGGER.debug("Native SD download response: %s", fields)
+                    self._download_response_details.append(fields)
+                    del self._download_response_details[:-8]
+                    # ThingCameraSimple rejects result 2 instead of treating
+                    # it as missing media or waiting for the reply deadline.
+                    if result == 2:
+                        self._fail_transport(NativeRelayPlaybackError(
+                            f"Camera rejected native SD download ({fields})"))
+                        continue
                 audio_format = recording_download_audio_format(
                     command, route=self._download_route, request_id=self._stream_id,
                 )
@@ -2109,6 +2138,12 @@ class NativeRelayPlaybackSession:
                 # OnCommandPackageRecved splits the first native uint32 into major and minor.
                 version = int.from_bytes(command.payload[:4], "little")
                 self.download_device_version = (version >> 16, version & 0xFFFF)
+                _LOGGER.debug(
+                    "Native camera download version: command=10/0 version=%s "
+                    "new_download_supported=%s",
+                    self.download_device_version,
+                    self.download_device_version[0] > 0 and self.download_device_version[1] > 1,
+                )
             if (
                 self._playback_started
                 and self._stream_id is not None

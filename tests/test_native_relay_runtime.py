@@ -101,12 +101,13 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
     assert playback.stop_count == 1
 
 
-@pytest.mark.parametrize("with_audio, dropped_audio, download_wire", [
-    (False, False, None), (True, False, None), (False, True, None),
-    (True, False, (11, 0)), (True, False, (100, 8)), (True, False, (100, 16)),
+@pytest.mark.parametrize("with_audio, dropped_audio, download_wire,native_requested", [
+    (False, False, None, False), (True, False, None, False), (False, True, None, False),
+    (True, False, (11, 0), True), (True, False, (100, 8), True), (True, False, (100, 16), True),
+    (True, False, None, True), (False, False, None, True),
 ])
 def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
-    tmp_path, monkeypatch, with_audio, dropped_audio, download_wire,
+    tmp_path, monkeypatch, caplog, with_audio, dropped_audio, download_wire, native_requested,
 ):
     import subprocess
     from types import SimpleNamespace
@@ -175,7 +176,14 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
                 self.frames.get_nowait()
 
     playback = Download()
-    runtime = NativeRelayRuntimeSession(camera_config(), app_session=APP_SESSION)
+    playback.download_device_version = (1, 1)
+    storage = 33554432 | (2 if download_wire else 0)
+    if native_requested and not download_wire:
+        storage = 0
+    runtime = NativeRelayRuntimeSession(
+        replace(camera_config(), skill=json.dumps({"localStorage": storage})),
+        app_session=APP_SESSION,
+    )
 
     async def run_native_download(request, event_handler):
         relay = NativeRelayPlaybackSession(
@@ -266,7 +274,7 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
 
     def receive(_dev, _config, _auth, start, end, output, **kwargs):
         NativePlaybackSessionRunner(start_playback).receive_clip(
-            start, end, output, native_download=bool(download_wire),
+            start, end, output, native_download=native_requested,
             catalog_day=date(2026, 1, 1) if download_wire == (100, 16) else None,
         )
 
@@ -279,7 +287,11 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
         "cameras": [{"devId": "camera", "clips": [{"start": start, "end": start + 1} for start in (10000, 11800)]}],
     })
     monkeypatch.setattr(client, "cleanup_cached_media", lambda *args: {})
-    result = client.sync_recordings()
+    with caplog.at_level("DEBUG"):
+        result = client.sync_recordings()
+    if native_requested:
+        assert f"local_storage={storage}" in caplog.text
+        assert f"route={'dedicated_download' if download_wire else 'sd_playback'}" in caplog.text
     if dropped_audio:
         assert result["downloaded"] == 0 and result["failed"] == 1
         assert not client.clip_path("camera", 11800, 11801).exists()

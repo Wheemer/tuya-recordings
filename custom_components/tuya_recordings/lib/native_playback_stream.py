@@ -165,9 +165,41 @@ class NativeDownloadStreamParser(NativePlaybackStreamParser):
         if not 0 <= task_id <= 0xFFFF:
             raise NativePlaybackStreamError("Native download task ID must fit in 16 bits")
         self._task_id = task_id
+        self.records_received = 0
+        self.bytes_received = 0
+        self.stale_frames = 0
+        self.video_frames = 0
+        self.audio_frames = 0
+        self.framing_errors = 0
+
+    @property
+    def diagnostics(self) -> str:
+        return (
+            f"records={self.records_received}, bytes={self.bytes_received}, "
+            f"video={self.video_frames}, audio={self.audio_frames}, "
+            f"stale_tasks={self.stale_frames}, buffered={self.buffered_bytes}, "
+            f"framing_errors={self.framing_errors}"
+        )
 
     def feed(self, data: bytes) -> list[NativePlaybackStreamFrame]:
-        return [frame for frame in super().feed(data) if frame.field_24 >> 16 == self._task_id]
+        self.records_received += 1
+        self.bytes_received += len(data)
+        try:
+            frames = super().feed(data)
+        except NativePlaybackStreamError:
+            self.framing_errors += 1
+            raise
+        accepted = []
+        for frame in frames:
+            if frame.field_24 >> 16 != self._task_id:
+                self.stale_frames += 1
+                continue
+            if frame.is_audio:
+                self.audio_frames += 1
+            else:
+                self.video_frames += 1
+            accepted.append(frame)
+        return accepted
 
 
 def _lookup(index: int, values: tuple[int, ...], default: int) -> int:
