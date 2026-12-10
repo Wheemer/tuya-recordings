@@ -690,6 +690,10 @@ class TuyaRecordingsClient:
             return "expired"
         if self.media_sync_hours > 0 and end < now - self.media_sync_hours * 3600:
             return "outside_download_window"
+        if (dev_id, start, end) in self._media_failures:
+            return "download_failed"
+        if CAMERA_COMMANDS.wake_report_on_cooldown(dev_id):
+            return "deferred"
         return "pending"
 
     def _maintain_local_media_locked(self) -> dict[str, Any]:
@@ -1682,7 +1686,19 @@ class TuyaRecordingsClient:
                     else:
                         busy_cameras.add(dev_id)
                     continue
-                except (CameraWorkCancelled, TuyaRecordingsAuthError):
+                except CameraWorkCancelled:
+                    check_cancelled()
+                    if not operation_deadline.is_set():
+                        raise
+                    self._media_failures[key] = time.time()
+                    failures_changed = True
+                    result["failed"] += 1
+                    failed_cameras.add(dev_id)
+                    result["failed_cameras"] = sorted(failed_cameras)
+                    self._set_media_sync_status("running", last_error="Recording download timed out")
+                    LOGGER.warning("Media Sync download deadline expired for %s %s-%s; deferring this camera and continuing other cameras", dev_id, start, end)
+                    continue
+                except TuyaRecordingsAuthError:
                     raise
                 except Exception as exc:
                     check_cancelled()
