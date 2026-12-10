@@ -619,14 +619,6 @@ def test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart(
                 return
             refreshed_offers.append(body)
             if dual:
-                lan_replies.put({
-                    "header": {"type": "answer", "sessionid": "wrong-session"},
-                    "msg": {"sdp": answer_sdp()},
-                })
-                lan_replies.put({
-                    "header": {"type": "answer", "sessionid": header["sessionid"]},
-                    "msg": {"sdp": answer_sdp()},
-                })
                 if outcome in {"lan_answer", "lan_answer_no_wake", "lan_answer_mqtt_status"}:
                     return
             if outcome in {"home", "wake", "http_wake", "missing", "hub", "lan_delivery_fail", "mqtt_and_lan_answer"} or (outcome == "resend" and len(refreshed_offers) == 2):
@@ -739,6 +731,12 @@ def test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart(
             def __init__(self, **kwargs):
                 pass
 
+            def configure_offer_metadata(self, **kwargs):
+                pass
+
+            async def async_send_offer(self, *args):
+                raise relay_module.NativeLanSignalError("fixture LAN acknowledgement timeout")
+
             async def async_connect(self):
                 events.append("lan-connect")
 
@@ -799,7 +797,20 @@ def test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart(
             device._send_receive = query
             device.receive = receive
             device.close = close
-            device.send = lambda _: pytest.fail("Receive-only LAN must not publish signaling")
+            def send_signal(payload):
+                assert payload.cmd == 32
+                message = json.loads(payload.payload)
+                assert message["header"]["type"] in {"offer", "candidate", "disconnect"}
+                assert message["header"]["to"] == dev
+                if message["header"]["type"] == "offer":
+                    # LAN-only cameras reply to the LAN offer, not a mocked
+                    # side effect of an MQTT publication.
+                    for session_id in ("wrong-session", message["header"]["sessionid"]):
+                        lan_replies.put({
+                            "header": {"type": "answer", "sessionid": session_id},
+                            "msg": {"sdp": answer_sdp()},
+                        })
+            device.send = send_signal
             return device
 
         monkeypatch.setattr(relay_module.Lan302Client, "_open_device", open_device)

@@ -1,5 +1,10 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-5 (2026-12-10)
+
+- Match the APK's LAN offer and candidate dispatch when an existing LAN signaling connection accompanies MQTT. Previously that LAN connection only listened for replies.
+- Correct LAN discovery timing: the APK's six-second interval is a resend interval, not a discovery timeout. Allow two bounded discovery cycles, retaining packet validation and camera safety limits.
+
 ## Tuya Recordings v0.4.17-4 (2026-12-10)
 
 - Prevent a timed-out Media Sync download from repeatedly blocking the queue. Remember the failed recording for cooldown and let other recordings progress on subsequent bounded passes.

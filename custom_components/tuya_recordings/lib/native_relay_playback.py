@@ -217,6 +217,7 @@ class NativeRelayPlaybackSession:
         self._moto: MotoClient | Lan302Client | None = None
         self._status_lan: Lan302Client | None = None
         self._answer_lan: Lan302Client | None = None
+        self._auxiliary_lan_offer_sent = False
         self._failed_lan_answer_details = "not_open"
         self._answer_mqtt: MotoClient | None = None
         self._lan_answers_alive = False
@@ -394,6 +395,7 @@ class NativeRelayPlaybackSession:
             f"lan={self._lan_status}, offer={self._offer_status}, "
             "offer_delivery=unconfirmed, "
             f"answer={self._answer_status}, "
+            f"auxiliary_lan_offer_sent={self._auxiliary_lan_offer_sent}, "
             f"offer_retries={self._offer_retries}, "
             f"http_initialized={self._http_initialized}, phase={self._connect_phase}, "
             f"mode={self._connect_mode}, elapsed_seconds={elapsed}, "
@@ -661,6 +663,22 @@ class NativeRelayPlaybackSession:
                 f"Native MQTT offer publish failed ({self.transport_diagnostics})"
             ) from err
         self._offer_status = "published"
+        lan = self._answer_lan
+        if lan is not None and self._native_config.p2p_policy != 1:
+            # Native ab88c queues outgoing offers on both the LAN and MQTT
+            # callbacks. A reply-only LAN socket omits half that dispatch.
+            lan.configure_offer_metadata(
+                moto_id=self._stream_config.moto_id,
+                security_level=self._native_config.p2p_security_level,
+                preconnect=self._native_config.signaling_preconnect,
+            )
+            try:
+                await lan.async_send_offer(sdp, ice_servers, trace_id, tcp_token, log_config)
+            except (NativeLanSignalError, OSError) as error:
+                self._answer_channel_failures["LAN"] = type(error).__name__
+                self._lan_answers_alive = False
+            else:
+                self._auxiliary_lan_offer_sent = True
         if self._on_demand_catalog or self._retry_mqtt_offer:
             self._retry_offer = (started, send_offer)
 
@@ -1982,12 +2000,15 @@ class NativeRelayPlaybackSession:
             self._command_candidates.append(candidate)
             if self._command is not None:
                 self._queue_command_candidate(candidate)
-        moto = self._moto
-        if moto is None:
-            return
-        task = asyncio.create_task(self._send_candidate(moto, candidate))
-        self._candidate_tasks.add(task)
-        task.add_done_callback(self._candidate_tasks.discard)
+        channels = [self._moto]
+        if self._auxiliary_lan_offer_sent and self._answer_lan is not self._moto:
+            channels.append(self._answer_lan)
+        for channel in channels:
+            if channel is None:
+                continue
+            task = asyncio.create_task(self._send_candidate(channel, candidate))
+            self._candidate_tasks.add(task)
+            task.add_done_callback(self._candidate_tasks.discard)
 
     async def _send_candidate(self, moto: MotoClient | Lan302Client, candidate: str) -> None:
         try:
