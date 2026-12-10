@@ -70,14 +70,17 @@ OpenAPI services and Tuya Cloud video storage are also not required.
 
 ### HACS
 
-[![Open your Home Assistant instance and add this repository to HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Wheemer&repository=tuya-recordings&category=integration)
-
 1. Open **HACS** in Home Assistant.
-2. Add `https://github.com/Wheemer/tuya-recordings` as a custom repository in
-   the **Integration** category.
+2. Search for **Tuya Recordings**.
 3. Download **Tuya Recordings** and restart Home Assistant when HACS asks.
 4. Go to **Settings > Devices & services > Add integration** and select
    **Tuya Recordings**.
+
+While the default-store submission is pending, or if the search does not find
+it, add `https://github.com/Wheemer/tuya-recordings` as a custom repository in
+the **Integration** category, then follow the download steps above.
+
+[![Open your Home Assistant instance and add this repository to HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Wheemer&repository=tuya-recordings&category=integration)
 
 ### Pre-releases
 

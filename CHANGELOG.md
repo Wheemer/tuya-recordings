@@ -1,5 +1,15 @@
 # Changelog
 
+## Tuya Recordings v0.4.17 (2026-12-10)
+
+- Add HEVC video and Opus audio support, correct AAC packet handling, and preserve genuinely video-only recordings. Browser playback depends on codec support.
+- Use supported native SD download routes for Media Sync, retaining the playback-based route for cameras without native-download capability.
+- Continue automatic Sync in bounded passes without repeated manual refreshes or redundant catalog scans. Resume eligible work after cooldown while retaining camera safety limits.
+- Correct LAN signaling, discovery timing, and connection-close handling.
+- Remove dependencies on private core Tuya internals. Preserve notification sensors through public entity state changes.
+- Keep media browsing and sensor updates free of blocking cache, thumbnail, and timezone file access on Home Assistant's event loop.
+- Update HACS installation instructions.
+
 ## Tuya Recordings v0.4.17-7 (2026-12-10)
 
 - Respect the camera's advertised native-download capability when selecting Media Sync's transfer method. Retain SD-playback recording for cameras without that capability, rather than forcing a dedicated download command.

@@ -16,7 +16,6 @@ ALARM_MESSAGE = "alarm_message"
 INITIATIVE_MESSAGE = "initiative_message"
 NOTIFICATION_STATUS_CODES = (ALARM_MESSAGE, INITIATIVE_MESSAGE)
 TUYA_DOMAIN = "tuya"
-TUYA_HA_SIGNAL_UPDATE_ENTITY = "tuya_entry_update"
 EVENT_ENTITY_SUFFIX = "_doorbell_message"
 
 
@@ -85,30 +84,28 @@ def tuya_camera_event_entities(hass: HomeAssistant) -> list[str]:
         if state.entity_id.endswith(EVENT_ENTITY_SUFFIX)
         or ((entity := registry.async_get(state.entity_id)) is not None
             and entity.platform == TUYA_DOMAIN
-            and entity.unique_id.endswith(EVENT_ENTITY_SUFFIX))
+            and (
+                entity.unique_id.endswith(EVENT_ENTITY_SUFFIX)
+                or any(isinstance(value, str) and value.startswith("ipc_")
+                       for value in state.attributes.get("event_types", []))
+                or notification_event_code(state.state, state.attributes) is not None
+            ))
     )
 
 
-def tuya_notification_source(hass: HomeAssistant, entity_id: str) -> tuple[str | None, Any]:
-    """Resolve an official Tuya event entity to its cloud device and manager."""
+def tuya_notification_source(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Resolve a public Tuya entity through the entity and device registries."""
     entity_entry = er.async_get(hass).async_get(entity_id)
     if entity_entry is None or entity_entry.platform != TUYA_DOMAIN or entity_entry.device_id is None:
-        return None, None
+        return None
     device_entry = dr.async_get(hass).async_get(entity_entry.device_id)
     if device_entry is None:
-        return None, None
+        return None
     tuya_device_id = next(
         (identifier for domain, identifier in device_entry.identifiers if domain == TUYA_DOMAIN),
         None,
     )
-    if tuya_device_id is None:
-        return None, None
-    for tuya_entry in hass.config_entries.async_loaded_entries(TUYA_DOMAIN):
-        runtime_data = getattr(tuya_entry, "runtime_data", None)
-        manager = getattr(runtime_data, "manager", None)
-        if manager is not None and tuya_device_id in manager.device_map:
-            return tuya_device_id, manager
-    return tuya_device_id, None
+    return tuya_device_id
 
 
 def camera_name_from_event_state(state: State | None, entity_id: str) -> str:
@@ -133,14 +130,14 @@ def watch_camera_notification_sources(hass, entry, add_source):
                 return
         inventory = entry.data.get("device_inventory")
         for entity_id in tuya_camera_event_entities(hass):
-            dev_id, manager = tuya_notification_source(hass, entity_id)
+            dev_id = tuya_notification_source(hass, entity_id)
             if not dev_id or (isinstance(inventory, dict) and dev_id not in inventory):
                 continue
             identity = dev_id or entity_id
             if identity in seen:
                 continue
             seen.add(identity)
-            add_source(entity_id, camera_name_from_event_state(hass.states.get(entity_id), entity_id), dev_id, manager)
+            add_source(entity_id, camera_name_from_event_state(hass.states.get(entity_id), entity_id), dev_id)
 
     discover()
     if hasattr(hass, "bus") and hasattr(entry, "async_on_unload"):
@@ -161,7 +158,9 @@ def _candidate_event_values(state: str, attributes: Mapping[str, Any]) -> list[s
             values.append(value)
     if state not in {"unknown", "unavailable"}:
         values.append(state)
-    for value in attributes.values():
+    for key, value in attributes.items():
+        if key == "event_types":
+            continue
         values.extend(_extract_ipc_codes(value))
     return values
 

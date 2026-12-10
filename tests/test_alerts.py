@@ -26,6 +26,10 @@ def test_notification_event_code_ignores_detection_setting_names():
     assert notification_event_code("on", {"friendly_name": "Camera Motion alarm"}) is None
 
 
+def test_advertised_event_types_are_not_a_detection():
+    assert notification_event_code("unknown", {"event_types": ["ipc_human", "ipc_motion"]}) is None
+
+
 def test_notification_clear_requires_explicit_alarm_false():
     assert notification_is_cleared({"cmd": "ipc_human", "alarm": False}) is True
     assert notification_is_cleared({"cmd": "ipc_human", "alarm": True}) is False
@@ -53,7 +57,7 @@ def test_notification_discovery_is_account_scoped_and_adds_late_sources(monkeypa
     listeners, added = {}, []
     monkeypatch.setattr(module, "tuya_camera_event_entities", lambda _: list(sources))
     monkeypatch.setattr(module, "tuya_notification_source",
-        lambda _, entity: (entity.split('.')[1].removesuffix('_doorbell_message'), None))
+        lambda _, entity: entity.split('.')[1].removesuffix('_doorbell_message'))
     hass = SimpleNamespace(states=SimpleNamespace(get=lambda _: None),
         bus=SimpleNamespace(async_listen=lambda name, callback: listeners.setdefault(name, callback)))
     entry = SimpleNamespace(data={"device_inventory": {"first": "First", "late": "Late"}},
