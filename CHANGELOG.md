@@ -1,5 +1,9 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-6 (2026-12-10)
+
+- Start automatic Media Sync 30 seconds after integration setup instead of five minutes. Keep the recurring 15-minute interval and camera safety limits unchanged.
+
 ## Tuya Recordings v0.4.17-5 (2026-12-10)
 
 - Match the APK's LAN offer and candidate dispatch when an existing LAN signaling connection accompanies MQTT. Previously that LAN connection only listened for replies.
