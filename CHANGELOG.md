@@ -1,5 +1,10 @@
 # Changelog
 
+## Tuya Recordings v0.4.17-4 (2026-12-10)
+
+- Prevent a timed-out Media Sync download from repeatedly blocking the queue. Remember the failed recording for cooldown and let other recordings progress on subsequent bounded passes.
+- Show failed downloads and camera-cooldown deferrals separately from recordings awaiting download.
+
 ## Tuya Recordings v0.4.17-3 (2026-12-07)
 
 - Media Sync uses the camera's native SD download protocol when the negotiated version supports it, including the encrypted download route on newer cameras. Timeline playback is unchanged.

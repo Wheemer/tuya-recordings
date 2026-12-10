@@ -8,6 +8,34 @@ import pytest
 from custom_components.tuya_recordings import client as module
 from custom_components.tuya_recordings.lib.commands import _WORK_CANCEL, CameraCommandQueue
 
+def test_download_deadline_is_remembered_and_next_pass_prioritizes_other_clips(monkeypatch, tmp_path):
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "MEDIA_SYNC_INTER_ATTEMPT_DELAY", 0)
+    monkeypatch.setattr(module, "CAMERA_COMMANDS", CameraCommandQueue())
+    client = module.TuyaRecordingsClient({"media_sync_enabled": True}, media_storage_path=tmp_path)
+    index = {"cameras": [{"devId": "camera", "clips": [
+        {"start": 300, "end": 310}, {"start": 200, "end": 210}]}]}
+    monkeypatch.setattr(client, "refresh_recent_recordings", lambda: index)
+    monkeypatch.setattr(client, "_recover_interrupted_media_sync", lambda: 0)
+    calls = []
+    def download(dev, start, end, path, **kwargs):
+        calls.append(start)
+        if start == 300:
+            clock[0] += 1000
+            raise module.CameraWorkCancelled("operation deadline")
+    monkeypatch.setattr(client, "download_clip", download)
+    first = client.sync_recordings()
+    assert first["failed"] == 1 and first.get("yielded")
+    assert client.local_recording_status("camera", 300, 310) == "download_failed"
+    assert not first.get("cancelled")
+    calls.clear()
+    second = client.sync_recordings()
+    assert calls == [200]
+    assert second["downloaded"] == 1
+    assert not client._media_sync_lock.locked()
+
+
 
 def test_backfill_discovers_and_downloads_older_days_newest_first(monkeypatch, tmp_path):
     from datetime import datetime, timedelta, timezone

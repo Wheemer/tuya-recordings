@@ -1155,7 +1155,7 @@ class TuyaRecordingsPanel extends HTMLElement {
   }
 
   renderClip(clip) {
-    const blocked = {deleted: "Deleted locally", expired: "Outside retention period", outside_download_window: "Outside download window"}[clip.local_status];
+    const blocked = {deleted: "Deleted locally", expired: "Outside retention period", outside_download_window: "Outside download window", download_failed: "Download failed; retry scheduled", deferred: "Download deferred: camera cooldown"}[clip.local_status];
     const pending = Boolean(this.data?.stats?.cache_only && !clip.cached && !blocked);
     const playable = !pending && !blocked && Boolean(clip.playback_url);
     const isPlaying = this.selectedClip && this.selectedClip.dev_id === clip.dev_id && this.selectedClip.start === clip.start && this.selectedClip.end === clip.end;
