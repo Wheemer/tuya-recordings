@@ -677,6 +677,7 @@ class NativePlaybackBrowserStreamMuxer:
     _first_video_timestamp: int = field(default=0, init=False, repr=False)
     _audio_format: tuple[int, int, int] | None = field(default=None, init=False, repr=False)
     _announced: bool = field(default=False, init=False, repr=False)
+    _finished: bool = field(default=False, init=False, repr=False)
     _h264_parameter_sets: bytes = field(default=b"", init=False, repr=False)
     _hevc_parameter_sets: bytes = field(default=b"", init=False, repr=False)
     _video_codec: str = field(default="", init=False, repr=False)
@@ -718,6 +719,7 @@ class NativePlaybackBrowserStreamMuxer:
         self._first_video_timestamp = 0
         self._audio_format = None
         self._announced = False
+        self._finished = False
         self._video_offset_announced = False
         self._h264_parameter_sets = b""
         self._hevc_parameter_sets = b""
@@ -793,6 +795,7 @@ class NativePlaybackBrowserStreamMuxer:
                 self._announced = True
             return
         if frame_type == NativePlaybackFrameType.FINISHED:
+            self._finished = True
             return
         if frame_type == NativePlaybackFrameType.ERROR:
             message = payload.get("info", {}).get("message") or "Native playback session reported an error"
@@ -920,7 +923,7 @@ class NativePlaybackBrowserStreamMuxer:
     def finish(self) -> None:
         if self._video_bytes <= 0:
             raise NativeMuxError("Native playback emitted no video packets")
-        if self._audio_bytes <= 0:
+        if self._audio_bytes <= 0 and not self._finished:
             raise NativeMuxError("Native playback emitted no audio packets")
         if self._packet_audio is not None:
             self._packet_audio.close()
@@ -1122,6 +1125,8 @@ class NativePlaybackInteractiveBrowserMuxer:
             self._muxer.handle_event(event)
             return
         if frame_type == NativePlaybackFrameType.FINISHED:
+            if self._muxer is not None:
+                return self._muxer.handle_event(event)
             return
         if self._muxer is None:
             raise NativeMuxError("Interactive playback emitted media before start")

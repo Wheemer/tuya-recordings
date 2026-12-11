@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 from pathlib import Path
 
-from homeassistant.components import panel_custom
+from homeassistant.components import frontend as ha_frontend, panel_custom
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import HomeAssistant
 
@@ -23,19 +23,34 @@ def _asset_revision(frontend_path: Path) -> str:
 
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
-    if hass.data.setdefault(DOMAIN, {}).get("_panel_registered"):
-        return
+    lock = hass.data.setdefault(DOMAIN, {}).setdefault("_frontend_registration_lock", asyncio.Lock())
+    async with lock:
+        await _async_register_frontend(hass)
+
+
+async def _async_register_frontend(hass: HomeAssistant) -> None:
+    data = hass.data.setdefault(DOMAIN, {})
     frontend_path = Path(__file__).parent / "frontend"
-    revision = hass.data[DOMAIN].get("_frontend_revision")
-    if not hass.data[DOMAIN].get("_static_registered"):
-        revision = await asyncio.to_thread(_asset_revision, frontend_path)
-        await hass.http.async_register_static_paths([
+    revision = await asyncio.to_thread(_asset_revision, frontend_path)
+    previous_revision = data.get("_frontend_revision")
+    revisions = data.setdefault("_frontend_registered_revisions", set())
+    if data.get("_static_registered") and previous_revision:
+        revisions.add(previous_revision)
+    if revision not in revisions:
+        paths = [
             StaticPathConfig(f"{STATIC_URL_PATH}/panel-{revision}.js", str(frontend_path / "panel.js"), cache_headers=False),
             StaticPathConfig(f"{STATIC_URL_PATH}/camera-player-{revision}.js", str(frontend_path / "camera-player.js"), cache_headers=False),
-            StaticPathConfig(STATIC_URL_PATH, str(frontend_path), cache_headers=False),
-        ])
-        hass.data[DOMAIN]["_frontend_revision"] = revision
-        hass.data[DOMAIN]["_static_registered"] = True
+        ]
+        if not data.get("_static_registered"):
+            paths.append(StaticPathConfig(STATIC_URL_PATH, str(frontend_path), cache_headers=False))
+        await hass.http.async_register_static_paths(paths)
+        revisions.add(revision)
+        data["_static_registered"] = True
+    if data.get("_panel_registered"):
+        if revision == previous_revision:
+            return
+        ha_frontend.async_remove_panel(hass, FRONTEND_URL_PATH, warn_if_unknown=False)
+    data["_frontend_revision"] = revision
     await panel_custom.async_register_panel(
         hass=hass,
         frontend_url_path=FRONTEND_URL_PATH,

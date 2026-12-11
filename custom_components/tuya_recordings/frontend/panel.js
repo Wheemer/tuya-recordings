@@ -158,7 +158,7 @@ class TuyaRecordingsPanel extends HTMLElement {
     const currentData = this.data;
     const params = new URLSearchParams({entry_id: account, camera, date});
     try {
-      const data = await this._hass.callApi("GET", `tuya_recordings/panel?${params}`);
+      const data = await this.requestPanelData(params);
       if (!this.isConnected || !this.selectedClip || revision !== this.dataLoadRevision || currentData !== this.data
         || account !== this.selectedAccount || camera !== this.selectedCamera || date !== this.selectedDate) return;
       const updated = data.cameras?.find(item => item.dev_id === camera);
@@ -166,9 +166,13 @@ class TuyaRecordingsPanel extends HTMLElement {
       this.data.notification_refresh_pending = data.notification_refresh_pending;
       this.data.catalog_refresh_pending = data.catalog_refresh_pending;
       this.render();
-      this.scheduleCatalogRefresh();
     } catch {
       this.debugPlayback("marker-refresh-error", this.selectedClip);
+    } finally {
+      if (this.isConnected && this.selectedClip && revision === this.dataLoadRevision && currentData === this.data
+        && account === this.selectedAccount && camera === this.selectedCamera && date === this.selectedDate) {
+        this.scheduleCatalogRefresh();
+      }
     }
   }
 

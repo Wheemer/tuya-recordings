@@ -1036,7 +1036,7 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                     complete_sd_media = True
                     completed_events = []
                     runtime = NativeRelayRuntimeSession(config, app_session=APP_SESSION, first_frame_timeout=30)
-                    with pytest.raises(NativeRelayRuntimeError, match="completed SD playback before delivering both"):
+                    with pytest.raises(NativeRelayRuntimeError, match="completed SD playback before delivering usable media.*video=False"):
                         async with asyncio.timeout(1):
                             await runtime._interactive_connected(
                                 session, NativePlaybackRequest(start=100, end=110, fragments_json=fragments,

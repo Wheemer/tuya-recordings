@@ -11,6 +11,9 @@ from typing import Any
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
+
+from .const import DOMAIN
 
 ALARM_MESSAGE = "alarm_message"
 INITIATIVE_MESSAGE = "initiative_message"
@@ -119,9 +122,60 @@ def camera_name_from_event_state(state: State | None, entity_id: str) -> str:
     return object_id.replace("_", " ").title()
 
 
+def notification_unique_id(hass, entry, dev_id, entity_id, suffix):
+    """Keep the registered identity when the public source has been renamed."""
+    prefix = f"{entry.entry_id}_"
+    device_registry = dr.async_get(hass)
+    registry = er.async_get(hass)
+    for existing in registry.entities.values():
+        if (existing.platform != DOMAIN or existing.config_entry_id != entry.entry_id
+                or not existing.unique_id.startswith(prefix) or not existing.unique_id.endswith(suffix)):
+            continue
+        device = device_registry.async_get(existing.device_id) if existing.device_id else None
+        if device and (DOMAIN, f"{entry.entry_id}_camera_{dev_id}") in device.identifiers:
+            return existing.unique_id
+    return f"{prefix}{safe_unique_fragment(entity_id)}{suffix}"
+
+
+def notification_entity_name(hass, domain, unique_id, default):
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(domain, DOMAIN, unique_id)
+    entity = registry.async_get(entity_id) if entity_id else None
+    return entity.original_name if entity is not None and entity.original_name else default
+
+
+class NotificationSourceEntity:
+    """Rebind a public event source without replacing its dependent entity."""
+
+    _notification_unsubscribe = None
+
+    def _listen_notification_source(self):
+        self._notification_unsubscribe = async_track_state_change_event(
+            self.hass, [self.event_entity_id], self._handle_event_state_change,
+        )
+        self.async_on_remove(self._stop_notification_listener)
+
+    def _stop_notification_listener(self):
+        if self._notification_unsubscribe is not None:
+            self._notification_unsubscribe()
+            self._notification_unsubscribe = None
+
+    @callback
+    def async_rebind_notification_source(self, entity_id):
+        if entity_id == self.event_entity_id:
+            return
+        self.event_entity_id = entity_id
+        if self._notification_unsubscribe is not None:
+            self._stop_notification_listener()
+            self._notification_unsubscribe = async_track_state_change_event(
+                self.hass, [entity_id], self._handle_event_state_change,
+            )
+            self.async_write_ha_state()
+
+
 def watch_camera_notification_sources(hass, entry, add_source):
     """Discover late-loaded official sources without duplicating account entities."""
-    seen = set()
+    seen = {}
 
     @callback
     def discover(event=None):
@@ -135,9 +189,14 @@ def watch_camera_notification_sources(hass, entry, add_source):
                 continue
             identity = dev_id or entity_id
             if identity in seen:
+                previous, entities = seen[identity]
+                if previous != entity_id:
+                    for entity in entities:
+                        entity.async_rebind_notification_source(entity_id)
+                    seen[identity] = (entity_id, entities)
                 continue
-            seen.add(identity)
-            add_source(entity_id, camera_name_from_event_state(hass.states.get(entity_id), entity_id), dev_id)
+            entities = add_source(entity_id, camera_name_from_event_state(hass.states.get(entity_id), entity_id), dev_id)
+            seen[identity] = (entity_id, tuple(entities or ()))
 
     discover()
     if hasattr(hass, "bus") and hasattr(entry, "async_on_unload"):

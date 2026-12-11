@@ -866,10 +866,11 @@ async def _async_request_camera_work(
             entry_data.get(DATA_MEDIA_SYNC_REFRESH_CATALOG, False) or refresh_catalog
         )
         queued = True
-    if thumbnails and client.media_sync_enabled:
-        retry_after = float(entry_data.get(DATA_THUMBNAIL_SYNC_RETRY_AFTER) or 0)
-        if refresh_catalog and retry_after > _monotonic(hass):
-            return
+    thumbnail_cooling = (
+        refresh_catalog
+        and float(entry_data.get(DATA_THUMBNAIL_SYNC_RETRY_AFTER) or 0) > _monotonic(hass)
+    )
+    if thumbnails and client.media_sync_enabled and not thumbnail_cooling:
         if refresh_catalog:
             entry_data.pop(DATA_THUMBNAIL_SYNC_RETRY_AFTER, None)
         if not entry_data.get(DATA_THUMBNAIL_SYNC_RUNNING):
