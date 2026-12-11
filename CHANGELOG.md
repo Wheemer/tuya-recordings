@@ -1,5 +1,12 @@
 # Changelog
 
+## Tuya Recordings v0.4.19 (2026-12-11)
+
+- Use Home Assistant's configured FFmpeg binary for cached recordings, thumbnails, and legacy stream helpers.
+- Default new setups to seven-day local retention while preserving existing retention settings.
+- Defer downloads when free cache storage falls below 1 GiB, safely remove interrupted partials, and reserve room for MP4 finalization. Resume Sync when space is available.
+- Update bundled Plyr and vis-timeline assets and refresh the HACS and cache documentation.
+
 ## Tuya Recordings v0.4.18 (2026-12-10)
 
 - Allow completed video-only uncached playback without weakening detection of lost audio. Keep thumbnail errors and cooldowns from blocking Media Sync, and apply pacing between successful transfers.
