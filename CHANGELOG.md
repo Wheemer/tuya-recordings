@@ -1,5 +1,11 @@
 # Changelog
 
+## Tuya Recordings v0.4.20 (2026-12-11)
+
+- Add Home Assistant Repairs warnings for low cache space and unavailable, unwritable, or read-only storage.
+- Clear warnings automatically when storage recovers, with local-only checks after Sync, on option changes, and periodically even while camera activity is paused.
+- Bound storage-check waits and clean up warnings on unload without changing playback, Sync safety limits, or existing recordings.
+
 ## Tuya Recordings v0.4.19 (2026-12-11)
 
 - Use Home Assistant's configured FFmpeg binary for cached recordings, thumbnails, and legacy stream helpers.
