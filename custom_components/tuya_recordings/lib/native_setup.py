@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from ..const import (
@@ -24,6 +25,8 @@ from .native_media_crypto import NativeMediaSecretStore
 from .native_provider import NativeAppCameraConfigProvider
 from .native_relay_runtime import NativeRelayRuntimePool
 from .notification_history import person_history
+from .native_mux import NativePlaybackBrowserStreamMuxer, NativePlaybackInteractiveBrowserMuxer
+from .native_thumbnail import NativePlaybackThumbnailExtractor
 
 CONF_NATIVE_APP_CALL = "_native_app_call"
 
@@ -48,6 +51,8 @@ class _OwnedAppCall:
 
 def build_recordings_backend(
     entry_data: Mapping[str, Any],
+    *,
+    ffmpeg_binary: str = "ffmpeg",
 ) -> RecordingBackend:
     """Return the in-process native IMM/Simple backend or a fail-closed backend."""
 
@@ -93,6 +98,12 @@ def build_recordings_backend(
             close=close_backend,
         ),
         person_notification_times=person_history(app_call),
+        stream_muxer_factory=partial(NativePlaybackBrowserStreamMuxer, ffmpeg_binary=ffmpeg_binary),
+        interactive_muxer_factory=partial(
+            NativePlaybackInteractiveBrowserMuxer,
+            muxer_factory=partial(NativePlaybackBrowserStreamMuxer, ffmpeg_binary=ffmpeg_binary),
+        ),
+        thumbnail_extractor_factory=partial(NativePlaybackThumbnailExtractor, ffmpeg_binary=ffmpeg_binary),
     )
 
 

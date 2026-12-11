@@ -27,6 +27,7 @@ from .const import (
     CONF_MEDIA_SYNC_ENABLED,
     CONF_MEDIA_SYNC_HOURS,
     CONF_MEDIA_RETENTION_HOURS,
+    DEFAULT_MEDIA_RETENTION_HOURS,
     CONF_MEDIA_VIEW_RECORDINGS_ORDER,
     CONF_NATIVE_APP_SESSION,
     CONF_REGION,
@@ -78,7 +79,7 @@ class TuyaRecordingsConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_MEDIA_STORAGE_PATH: user_input[CONF_MEDIA_STORAGE_PATH],
                 CONF_MEDIA_SYNC_ENABLED: user_input[CONF_MEDIA_SYNC_ENABLED],
                 CONF_MEDIA_SYNC_HOURS: user_input[CONF_MEDIA_SYNC_HOURS],
-                CONF_MEDIA_RETENTION_HOURS: user_input.get(CONF_MEDIA_RETENTION_HOURS, 0),
+                CONF_MEDIA_RETENTION_HOURS: user_input.get(CONF_MEDIA_RETENTION_HOURS, DEFAULT_MEDIA_RETENTION_HOURS),
                 CONF_MEDIA_VIEW_RECORDINGS_ORDER: user_input[
                     CONF_MEDIA_VIEW_RECORDINGS_ORDER
                 ],
@@ -527,7 +528,7 @@ def _user_schema(user_input: dict[str, Any]) -> vol.Schema:
             ): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=5, max=3600, step=1, mode=selector.NumberSelectorMode.BOX)
             ),
-            vol.Required(CONF_MEDIA_RETENTION_HOURS, default=user_input.get(CONF_MEDIA_RETENTION_HOURS, 0)): selector.NumberSelector(
+            vol.Required(CONF_MEDIA_RETENTION_HOURS, default=user_input.get(CONF_MEDIA_RETENTION_HOURS, DEFAULT_MEDIA_RETENTION_HOURS)): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=0, max=8760, step=1, mode=selector.NumberSelectorMode.BOX)
             ),
         }

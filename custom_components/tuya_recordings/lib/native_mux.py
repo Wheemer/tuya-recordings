@@ -432,6 +432,7 @@ class NativePlaybackFmp4StreamMuxer:
     process_module: Any = subprocess
     pipe_factory: Any = os.pipe
     protocol: int = NATIVE_PLAYBACK_EVENT_VERSION
+    ffmpeg_binary: str = "ffmpeg"
     _video_handle: Any = field(default=None, init=False, repr=False)
     _audio_handle: Any = field(default=None, init=False, repr=False)
     _proc: Any = field(default=None, init=False, repr=False)
@@ -474,7 +475,7 @@ class NativePlaybackFmp4StreamMuxer:
         try:
             self._proc = self.process_module.Popen(
                 [
-                    "ffmpeg",
+                    self.ffmpeg_binary,
                     "-hide_banner",
                     "-loglevel",
                     "warning",
@@ -666,6 +667,7 @@ class NativePlaybackBrowserStreamMuxer:
     protocol: int = NATIVE_PLAYBACK_EVENT_VERSION
     _clock: NativePresentationClock = field(default_factory=NativePresentationClock, init=False, repr=False)
     stream_header: bytes = BROWSER_STREAM_MAGIC + _BROWSER_STREAM_SEGMENT.pack(0, 0)
+    ffmpeg_binary: str = "ffmpeg"
     _video_handle: Any = field(default=None, init=False, repr=False)
     _proc: Any = field(default=None, init=False, repr=False)
     _reader: threading.Thread | None = field(default=None, init=False, repr=False)
@@ -734,7 +736,7 @@ class NativePlaybackBrowserStreamMuxer:
         try:
             self._proc = self.process_module.Popen(
                 [
-                    "ffmpeg",
+                    self.ffmpeg_binary,
                     "-hide_banner",
                     "-loglevel",
                     "warning",

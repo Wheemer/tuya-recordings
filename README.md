@@ -81,8 +81,8 @@ OpenAPI services and Tuya Cloud video storage are also not required.
 4. Go to **Settings > Devices & services > Add integration** and select
    **Tuya Recordings**.
 
-While the default-store submission is pending, or if the search does not find
-it, add `https://github.com/Wheemer/tuya-recordings` as a custom repository in
+If the search does not find it, add
+`https://github.com/Wheemer/tuya-recordings` as a custom repository in
 the **Integration** category, then follow the download steps above.
 
 [![Open your Home Assistant instance and add this repository to HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Wheemer&repository=tuya-recordings&category=integration)
@@ -201,8 +201,17 @@ activity is paused, or camera downloads fail. It does not contact cameras or
 delete anything from their SD cards. Cleanup yields to active work and defers
 recently served videos so normal playback is not interrupted. Existing installs
 without a separate retention setting inherit their previous Sync window;
-new installs default to unlimited retention. Review these options before
-enabling Sync on a storage location with limited free space.
+explicit retention choices, including unlimited (`0`), are preserved.
+New installs default to seven days. Retention is measured from the current
+time, not the newest recording.
+
+Downloads defer when less than 1 GiB is free on the cache filesystem. Active
+transfers check this reserve at most once per second and discard partial files
+when space runs low. Finalization also requires room for another copy of the
+downloaded file above that reserve. This is a safety margin, not a disk quota;
+other applications can still consume space. Cleanup continues independently.
+Thumbnails and MP4 finalization use Home Assistant's configured FFmpeg binary,
+including a custom `ffmpeg_bin`. No media transcoding is performed.
 
 Use the trash icon on a cached recording to delete its local video and thumbnail.
 The catalog entry remains marked **Deleted locally**, and Sync will not download
