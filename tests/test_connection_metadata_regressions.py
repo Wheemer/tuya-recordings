@@ -122,7 +122,8 @@ async def test_failed_auxiliary_broker_does_not_block_lan_offer_or_repeat_wake(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capable", [True, False])
-async def test_passive_lan_listener_uses_transport_capability_not_sd_schema(monkeypatch, capable):
+@pytest.mark.parametrize("wake_direct", [True, False])
+async def test_passive_lan_listener_uses_transport_capability_not_sd_schema(monkeypatch, capable, wake_direct):
     events = []
 
     class Lan:
@@ -140,7 +141,7 @@ async def test_passive_lan_listener_uses_transport_capability_not_sd_schema(monk
 
     monkeypatch.setattr(runtime, "Lan302Client", Lan)
     monkeypatch.setattr(runtime, "_DISCONNECT_GRACE_SECONDS", 0)
-    config = replace(camera_config(), wake_direct=True, sd_low_power_wake=False,
+    config = replace(camera_config(), wake_direct=wake_direct, sd_low_power_wake=False,
                      lan_signaling_capable=capable)
     session = runtime.NativeRelayPlaybackSession(config, APP_SESSION)
     session._answer = asyncio.get_running_loop().create_future()
@@ -149,6 +150,27 @@ async def test_passive_lan_listener_uses_transport_capability_not_sd_schema(monk
         assert events == (["connect", "listen"] if capable else [])
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("profile", ["smart_life", "tuya_smart"])
+@pytest.mark.parametrize("via_button", [False, True])
+def test_catalog_accepts_lan_answer_without_wake_route(
+    monkeypatch, tmp_path, caplog, profile, via_button,
+):
+    from test_native_relay_playback import (
+        test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart,
+    )
+
+    original = NativeAppCameraConfigProvider.session_config
+
+    def without_wake_route(self, dev_id):
+        config = original(self, dev_id)
+        return replace(config, wake_direct=False)
+
+    monkeypatch.setattr(NativeAppCameraConfigProvider, "session_config", without_wake_route)
+    test_refreshed_pv_completes_mqtt_handshake_and_catalog_without_restart(
+        monkeypatch, tmp_path, caplog, "lan_answer_no_wake", via_button, profile, None,
+    )
 
 
 @pytest.mark.asyncio

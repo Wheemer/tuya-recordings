@@ -51,6 +51,7 @@ def media_info(codec_name, codec_id, *, frame_no=1, key_frame=False, sample_rate
 
 @pytest.mark.parametrize("audio_codec, codec_id, stream_codec", [
     ("g711u", 133, "pcm_mulaw"), ("g711a", 132, "pcm_alaw"), ("opus", 86076, "opus"),
+    ("aac", 4, "aac"),
 ])
 @pytest.mark.parametrize("bframes,pyramid", [(0, 0), (3, 0), (8, 0), (3, 1), (8, 1)])
 def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec, bframes, pyramid):
@@ -60,6 +61,7 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
         BROWSER_STREAM_AUDIO_G711U,
         BROWSER_STREAM_AUDIO_G711A,
         BROWSER_STREAM_AUDIO_OPUS_MP4,
+        BROWSER_STREAM_AUDIO_AAC_MP4,
         _h264_nals,
     )
     from custom_components.tuya_recordings.lib.native_thumbnail import (
@@ -93,6 +95,13 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     with av.open(io.BytesIO(raw), format="hevc") as source:
         expected_pictures = pictures(source)
     audio_payload = b"\xff\x99\x19\x7f" * 200
+    if audio_codec == "aac":
+        adts = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "0.1", "-c:a", "aac", "-ac", "1", "-f", "adts", "pipe:1",
+        ], timeout=15)
+        size = ((adts[3] & 3) << 11) | (adts[4] << 3) | (adts[5] >> 5)
+        audio_payload = adts[:size]
     if audio_codec == "opus":
         ogg = subprocess.check_output([
             "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
@@ -129,7 +138,7 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
                 "timestamp": index * 100, "timestampScale": 1000,
             })
             audio = event(NativePlaybackFrameType.MEDIA_CODEC, audio_payload, {
-                **media_info("", codec_id, frame_no=index, sample_rate=48000 if audio_codec == "opus" else 8000, channels=1),
+                **media_info("", codec_id, frame_no=index, sample_rate=48000 if audio_codec in {"opus", "aac"} else 8000, channels=1),
                 "timestamp": index * 100, "timestampScale": 1000,
             })
             for muxer in (audit, browser):
@@ -154,7 +163,7 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     records = [(chunk[0], chunk[13:]) for chunk in chunks if len(chunk) >= 13]
     assert next(data for kind, data in records if kind == BROWSER_STREAM_VIDEO_CODEC).startswith(b"hvc1.1.")
     audio_record = {132: BROWSER_STREAM_AUDIO_G711A, 133: BROWSER_STREAM_AUDIO_G711U,
-                    86076: BROWSER_STREAM_AUDIO_OPUS_MP4}[codec_id]
+                    86076: BROWSER_STREAM_AUDIO_OPUS_MP4, 4: BROWSER_STREAM_AUDIO_AAC_MP4}[codec_id]
     assert any(kind == audio_record for kind, _ in records)
     assert records.index(next(item for item in records if item[0] == BROWSER_STREAM_VIDEO_CODEC)) < (
         records.index(next(item for item in records if item[0] == BROWSER_STREAM_VIDEO))
@@ -163,6 +172,23 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     with av.open(io.BytesIO(fmp4)) as output:
         assert output.streams.video[0].codec_context.codec_tag == "hvc1"
         assert pictures(output) == expected_pictures
+    # MP4 changes Annex-B framing, but must not encode or alter VCL NAL units.
+    expected_vcl = [nal for packet in packets for nal in _h264_nals(packet)
+                    if (nal[0] >> 1) & 63 < 32]
+    with av.open(io.BytesIO(fmp4)) as output:
+        actual_vcl = []
+        for packet in output.demux(video=0):
+            data = bytes(packet)
+            offset = 0
+            while offset < len(data):
+                size = int.from_bytes(data[offset:offset + 4], "big")
+                offset += 4
+                assert 0 < size <= len(data) - offset
+                nal = data[offset:offset + size]
+                if (nal[0] >> 1) & 63 < 32:
+                    actual_vcl.append(nal)
+                offset += size
+        assert actual_vcl == expected_vcl
     with av.open(io.BytesIO(fmp4)) as output:
         times = [float(frame.pts * frame.time_base) for frame in output.decode(video=0)]
         offsets = [struct.unpack(">d", data)[0] for kind, data in records if kind == BROWSER_STREAM_VIDEO_OFFSET]

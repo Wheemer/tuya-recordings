@@ -2456,7 +2456,11 @@ def test_query_recordings_uses_apk_v3_catalog_when_advertised():
 
 
 @pytest.mark.parametrize("bootstrap", ["app-token", "expired", "missing", "early-answer", "cloud-number"])
-def test_connect_uses_mqtt_signaling_and_requires_direct_ice(monkeypatch, bootstrap):
+@pytest.mark.parametrize("lost_signaling,failure_phase", [
+    (None, "connected"), ("MQTT", "connected"), ("LAN", "connected"),
+    ("MQTT", "answer"), ("LAN", "answer"),
+])
+def test_connect_uses_mqtt_signaling_and_requires_direct_ice(monkeypatch, bootstrap, lost_signaling, failure_phase):
     events = []
     captured = {}
 
@@ -2480,6 +2484,12 @@ def test_connect_uses_mqtt_signaling_and_requires_direct_ice(monkeypatch, bootst
             captured["offer"] = args
             if bootstrap != "early-answer":
                 self.on_answer(answer_sdp())
+                if failure_phase == "answer":
+                    captured["playback"]._on_signaling_failure("fixture channel EOF", transport=lost_signaling)
+                    if lost_signaling == "MQTT":
+                        raise relay_module.TuyaIpcP2pError("fixture publish after answer failed")
+            elif failure_phase == "answer" and lost_signaling == "MQTT":
+                raise relay_module.TuyaIpcP2pError("fixture publish after HTTP answer failed")
 
         async def async_send_candidate(self, candidate):
             events.append(("candidate", candidate))
@@ -2558,6 +2568,8 @@ def test_connect_uses_mqtt_signaling_and_requires_direct_ice(monkeypatch, bootst
             events.append("http-init")
             if bootstrap == "early-answer":
                 playback._on_answer(answer_sdp())
+                if failure_phase == "answer":
+                    playback._on_signaling_failure("fixture channel EOF", transport=lost_signaling)
             token = json.loads(camera_config().token)
             message = json.loads(body["msg"])
             captured["http_sdp"] = message["msg"]["sdp"]
@@ -2566,9 +2578,24 @@ def test_connect_uses_mqtt_signaling_and_requires_direct_ice(monkeypatch, bootst
             return {"p2pConfig": token}
 
         playback = NativeRelayPlaybackSession(config, APP_SESSION, call_api=gateway)
+        captured["playback"] = playback
         await playback.connect(media=False)
         try:
             captured["local"] = playback._stream_config.p2p_session
+            if lost_signaling:
+                assert not playback._direct_control_ready
+                if failure_phase == "connected":
+                    playback._on_signaling_failure("fixture channel EOF", transport=lost_signaling)
+                assert not playback._ended.done()
+                assert playback._answer_channel_failures[lost_signaling] == "fixture channel EOF"
+                payload = struct.pack("<4I", 0, 2026, 11, 1 << 1)
+                reply = struct.pack("<IIIHHI", 0x12345678, playback._next_request_id, 1, 3, 0, len(payload)) + payload
+                playback._on_control_record(encrypt_record(ANSWER_KEY, reply), ANSWER_KEY)
+                assert await playback.query_recording_days(date(2026, 11, 1)) == [date(2026, 11, 1)]
+                playback._on_disconnect(7)
+                assert playback._ended.done()
+                with pytest.raises(NativeRelayPlaybackError, match="close_reason=7"):
+                    playback._require_connected()
             await asyncio.sleep(0)
             assert playback.transport_diagnostics.startswith(
                 "transport=direct-ice, signaling=mqtt, relay=disabled"
@@ -2609,10 +2636,12 @@ def test_connect_uses_mqtt_signaling_and_requires_direct_ice(monkeypatch, bootst
     assert not hasattr(relay_module, "RelaySession")
 
 
-def test_connect_fails_closed_without_direct_ice_nomination(monkeypatch):
+@pytest.mark.parametrize("signaling_stops", [False, True])
+def test_connect_fails_closed_without_direct_ice_nomination(monkeypatch, signaling_stops):
     class FakeMoto:
         def __init__(self, **kwargs):
             self.on_answer = kwargs["on_answer"]
+            self.on_failure = kwargs["on_failure"]
 
         async def async_connect(self):
             pass
@@ -2622,6 +2651,9 @@ def test_connect_fails_closed_without_direct_ice_nomination(monkeypatch):
 
         async def async_send_offer(self, *args):
             self.on_answer(answer_sdp())
+            if signaling_stops:
+                self.on_failure("fixture EOF after accepted answer")
+                raise relay_module.TuyaIpcP2pError("fixture publish failed")
 
         async def async_send_candidate(self, candidate):
             pass
