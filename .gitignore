@@ -7,7 +7,13 @@ node_modules/
 
 notes/
 third_party_research/
-docs/
+# Track the public guides, but keep unrelated development notes out of Git.
+/docs/*
+!/docs/installation-and-configuration.md
+!/docs/playback-and-caching.md
+!/docs/entities-and-services.md
+!/docs/troubleshooting.md
+!/docs/release-signatures.md
 outputs/
 
 # Host-specific reverse-engineering and one-shot probe tooling.
