@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.components import frontend as ha_frontend
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -209,6 +210,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_data,
         cache_path=cache_path,
         hass=hass,
+        ffmpeg_binary=get_ffmpeg_manager(hass).binary,
     )
     native_inventory = _native_camera_inventory(entry_data)
     if native_inventory is not None:

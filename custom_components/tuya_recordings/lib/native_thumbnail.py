@@ -31,6 +31,7 @@ class NativePlaybackThumbnailExtractor:
     max_video_packets: int = 30
     max_attempts: int = 4
     retry_packet_interval: int = 3
+    ffmpeg_binary: str = "ffmpeg"
     _video: bytearray = field(default_factory=bytearray, init=False, repr=False)
     _video_packets: int = field(default=0, init=False, repr=False)
     _video_codec: str = field(default="", init=False, repr=False)
@@ -132,7 +133,7 @@ class NativePlaybackThumbnailExtractor:
 
     def _extract_jpeg(self) -> bool:
         command = [
-            "ffmpeg",
+            self.ffmpeg_binary,
             "-hide_banner",
             "-loglevel",
             "error",

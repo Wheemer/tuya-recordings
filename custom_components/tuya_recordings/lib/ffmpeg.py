@@ -11,17 +11,17 @@ import av
 _LOGGER = logging.getLogger(__name__)
 
 
-def finalize_mp4_for_browser(input_path: Path, output_path: Path, *, require_audio: bool = True) -> None:
+def finalize_mp4_for_browser(input_path: Path, output_path: Path, *, require_audio: bool = True, ffmpeg_binary: str = "ffmpeg") -> None:
     temp_path = output_path.with_suffix(".faststart.tmp.mp4")
     temp_path.unlink(missing_ok=True)
-    streams = _probe_stream_codecs(input_path)
+    streams = _probe_stream_codecs(input_path, ffmpeg_binary=ffmpeg_binary)
     _log_streams(streams, "before_finalization", input_path.name)
     _validate_audio_video_streams(streams, "before_finalization", require_audio=require_audio)
     raw_audio = any(stream.get("codec_name") in {"pcm_s16le", "pcm_mulaw", "pcm_alaw"}
                     for stream in streams or [])
     result = subprocess.run(
         [
-            "ffmpeg",
+            ffmpeg_binary,
             "-hide_banner",
             "-loglevel",
             "warning",
@@ -49,14 +49,14 @@ def finalize_mp4_for_browser(input_path: Path, output_path: Path, *, require_aud
         temp_path.unlink(missing_ok=True)
         raise RuntimeError("ffmpeg did not create a browser-playable Tuya recording")
     try:
-        _require_audio_video_streams(temp_path, require_audio=require_audio)
+        _require_audio_video_streams(temp_path, require_audio=require_audio, ffmpeg_binary=ffmpeg_binary)
     except Exception:
         temp_path.unlink(missing_ok=True)
         raise
     temp_path.replace(output_path)
 
 
-def extract_thumbnail_from_mp4(input_path: Path, output_path: Path) -> None:
+def extract_thumbnail_from_mp4(input_path: Path, output_path: Path, *, ffmpeg_binary: str = "ffmpeg") -> None:
     """Decode one JPEG from an already-cached MP4 without camera activity."""
     input_path = Path(input_path)
     output_path = Path(output_path)
@@ -68,7 +68,7 @@ def extract_thumbnail_from_mp4(input_path: Path, output_path: Path) -> None:
     try:
         result = subprocess.run(
             [
-                "ffmpeg",
+                ffmpeg_binary,
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -106,8 +106,8 @@ def extract_thumbnail_from_mp4(input_path: Path, output_path: Path) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def _require_audio_video_streams(path: Path, *, require_audio: bool = True) -> None:
-    streams = _probe_stream_codecs(path)
+def _require_audio_video_streams(path: Path, *, require_audio: bool = True, ffmpeg_binary: str = "ffmpeg") -> None:
+    streams = _probe_stream_codecs(path, ffmpeg_binary=ffmpeg_binary)
     _log_streams(streams, "after_finalization", path.name)
     _validate_audio_video_streams(streams, "after_finalization", require_audio=require_audio)
 
@@ -130,11 +130,11 @@ def _validate_audio_video_streams(streams: list[dict] | None, stage: str, *, req
         )
 
 
-def _probe_stream_codecs(path: Path) -> list[dict] | None:
+def _probe_stream_codecs(path: Path, *, ffmpeg_binary: str = "ffmpeg") -> list[dict] | None:
     try:
         result = subprocess.run(
             [
-                "ffprobe",
+                str(Path(ffmpeg_binary).with_name("ffprobe")),
                 "-hide_banner",
                 "-loglevel",
                 "error",

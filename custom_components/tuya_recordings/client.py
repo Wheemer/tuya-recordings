@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from homeassistant.util import dt as dt_util
+from .lib.storage_budget import StorageBudget
 
 from .const import (
     CONF_APP_PROFILE,
@@ -169,9 +170,11 @@ class TuyaRecordingsClient:
         media_storage_path: Path | None = None,
         recordings_backend: RecordingBackend | None = None,
         hass: Any | None = None,
+        ffmpeg_binary: str = "ffmpeg",
     ) -> None:
         self._closed = False
         self._hass = hass
+        self._ffmpeg_binary = ffmpeg_binary
         self._camera_inventory: dict[str, str] | None = None
         self._camera_availability: dict[str, tuple[float, bool]] = {}
         self._camera_inventory_source = "unconfigured"
@@ -210,7 +213,7 @@ class TuyaRecordingsClient:
         self._backend = recordings_backend or self._build_backend(entry_data)
 
     def _build_backend(self, entry_data: dict[str, Any]) -> RecordingBackend:
-        return build_recordings_backend(entry_data)
+        return build_recordings_backend(entry_data, ffmpeg_binary=self._ffmpeg_binary)
 
     @property
     def _recordings_backend(self) -> RecordingBackend:
@@ -1308,8 +1311,12 @@ class TuyaRecordingsClient:
         if not self._native_clip_playback_available:
             raise RuntimeError("Smart Life APK-native playback is not available")
 
-        playback_metadata = self._clip_playback_metadata(dev_id, start, end)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        storage_budget = StorageBudget(output_path.parent)
+        if storage_budget.is_set():
+            raise CameraWorkBusy("Recording download deferred: less than 1 GiB free storage")
+        cancellation = Cancellation(cancellation, storage_budget)
+        playback_metadata = self._clip_playback_metadata(dev_id, start, end)
         temp_output_path = output_path.with_suffix(".tmp.mp4")
         output_path.unlink(missing_ok=True)
         temp_output_path.unlink(missing_ok=True)
@@ -1318,25 +1325,34 @@ class TuyaRecordingsClient:
         try:
             if cancellation.is_set():
                 raise CameraWorkCancelled("Recording download cancelled")
-            self._recordings_backend.receive_clip(
-                dev_id,
-                {},
-                {},
-                int(start),
-                int(end),
-                temp_output_path,
-                verify_clip=verify_clip,
-                cancel_event=cancellation,
-                **playback_metadata,
-            )
+            with camera_work_scope(cancellation):
+                self._recordings_backend.receive_clip(
+                    dev_id,
+                    {},
+                    {},
+                    int(start),
+                    int(end),
+                    temp_output_path,
+                    verify_clip=verify_clip,
+                    cancel_event=cancellation,
+                    **playback_metadata,
+                )
             if cancellation.is_set():
                 raise CameraWorkCancelled("Recording download cancelled")
-            _finalize_mp4_for_browser(temp_output_path, output_path, require_audio=False)
+            if not storage_budget.can_fit(temp_output_path.stat().st_size):
+                storage_budget.exhausted = True
+                raise CameraWorkBusy("Recording finalization deferred: insufficient free storage")
+            _finalize_mp4_for_browser(temp_output_path, output_path, require_audio=False, ffmpeg_binary=self._ffmpeg_binary)
             temp_output_path.unlink(missing_ok=True)
         except (CameraWorkCancelled, CameraWorkBusy, TuyaRecordingsAuthError):
             self._cleanup_failed_download(temp_output_path, output_path)
+            if storage_budget.exhausted:
+                raise CameraWorkBusy("Recording download deferred: insufficient free storage") from None
             raise
         except Exception as exc:
+            if storage_budget.exhausted:
+                self._cleanup_failed_download(temp_output_path, output_path)
+                raise CameraWorkBusy("Recording download deferred: insufficient free storage") from exc
             if cancellation.is_set():
                 self._cleanup_failed_download(temp_output_path, output_path)
                 raise CameraWorkCancelled("Recording download cancelled") from exc
@@ -1743,9 +1759,10 @@ class TuyaRecordingsClient:
                     with camera_work_scope(operation_deadline):
                         self.download_clip(dev_id, start, end, output_path, verify_clip=False, log_traceback=False)
                     check_cancelled()
-                except CameraWorkBusy:
+                except CameraWorkBusy as exc:
                     check_cancelled()
                     result["deferred"] += 1
+                    self._set_media_sync_status("running", last_error=str(exc))
                     if CAMERA_COMMANDS.wake_report_on_cooldown(dev_id):
                         defer_camera(dev_id, "not_responding")
                     else:
@@ -2028,7 +2045,7 @@ class TuyaRecordingsClient:
             return None
         thumbnail_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            extract_thumbnail_from_mp4(clip_path, thumbnail_path)
+            extract_thumbnail_from_mp4(clip_path, thumbnail_path, ffmpeg_binary=self._ffmpeg_binary)
             return thumbnail_path
         except BaseException:
             thumbnail_path.unlink(missing_ok=True)

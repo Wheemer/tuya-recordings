@@ -102,7 +102,7 @@ def test_retention_option_is_independent_and_preserves_legacy_window():
     assert _options_schema(entry)({})[CONF_MEDIA_RETENTION_HOURS] == 48
     entry.options = {CONF_MEDIA_RETENTION_HOURS: 0}
     assert _options_schema(entry)({})[CONF_MEDIA_RETENTION_HOURS] == 0
-    assert _user_schema({})({})[CONF_MEDIA_RETENTION_HOURS] == 0
+    assert _user_schema({})({})[CONF_MEDIA_RETENTION_HOURS] == 168
 
 
 def test_camera_order_choices_use_saved_inventory_without_network():

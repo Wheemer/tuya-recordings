@@ -376,7 +376,8 @@ def test_cached_clip_thumbnail_is_local_and_never_contacts_camera(monkeypatch, t
     clip_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048 + b"moov")
     local_calls = []
 
-    def extract_local(source, output):
+    def extract_local(source, output, *, ffmpeg_binary):
+        assert ffmpeg_binary == "ffmpeg"
         local_calls.append((source, output))
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"\xff\xd8local-jpeg\xff\xd9")
@@ -410,7 +411,8 @@ def test_cached_clip_bypasses_camera_and_catalog_backoff(monkeypatch, tmp_path):
     clip_path.parent.mkdir(parents=True, exist_ok=True)
     clip_path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048 + b"moov")
 
-    def extract_local(source, output):
+    def extract_local(source, output, *, ffmpeg_binary):
+        assert ffmpeg_binary == "ffmpeg"
         assert source == clip_path
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"\xff\xd8local-jpeg\xff\xd9")
