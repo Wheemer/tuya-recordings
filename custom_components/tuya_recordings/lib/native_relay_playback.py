@@ -664,6 +664,10 @@ class NativeRelayPlaybackSession:
             await send_offer()
         except TuyaIpcP2pError as err:
             self._offer_status = "publish_failed"
+            if self._answer_status == "accepted":
+                # A valid signaling answer already supplies the negotiation;
+                # the authenticated ICE deadline still decides connectivity.
+                return
             raise NativeRelayPlaybackError(
                 f"Native MQTT offer publish failed ({self.transport_diagnostics})"
             ) from err
@@ -807,9 +811,9 @@ class NativeRelayPlaybackSession:
             self._mqtt_answers_alive = True
 
     async def _ensure_lan_answer_listener(self) -> None:
+        """Select device-local signaling independently of optional wake routing."""
         config = self._native_config
         if (self._answer is None or self._answer_lan is not None or self._lan_answer_attempted
-                or not config.wake_direct
                 or not (config.lan_signaling_capable or config.sd_status_lan_dp)):
             return
         self._lan_answer_attempted = True
@@ -2045,7 +2049,7 @@ class NativeRelayPlaybackSession:
         if self._closed:
             return
         self._answer_channel_failures[transport] = reason
-        if self._connected and self._direct_control_ready:
+        if self._connected or self._answer_status == "accepted":
             if transport == "MQTT":
                 self._mqtt_answers_alive = False
             else:

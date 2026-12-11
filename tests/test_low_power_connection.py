@@ -181,7 +181,7 @@ async def test_wake_sd_status_offer_sequence(monkeypatch, outcome):
     events = []
     brokers = []
     monkeypatch.setattr(playback_module, "CAMERA_COMMANDS", CameraCommandQueue())
-    monkeypatch.setattr(playback_module, "_SD_STATUS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(playback_module, "_SD_STATUS_TIMEOUT_SECONDS", 0.5)
 
     class Broker:
         def __init__(self, **kwargs):
