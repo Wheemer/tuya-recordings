@@ -1,5 +1,12 @@
 # Changelog
 
+## Tuya Recordings v0.4.21 (2026-12-11)
+
+- Use advertised LAN signaling support independently of optional camera wake metadata.
+- Preserve accepted answers and established LAN sessions when signaling disconnects, while retaining authentication, connection deadlines, and camera refusal handling.
+- Sign release archives automatically in GitHub Actions with Minisign signatures and the public key attached to each release.
+- Simplify the README, add linked configuration and troubleshooting guides, and update installation for the default Marketplace catalog.
+
 ## Tuya Recordings v0.4.20 (2026-12-11)
 
 - Add Home Assistant Repairs warnings for low cache space and unavailable, unwritable, or read-only storage.
