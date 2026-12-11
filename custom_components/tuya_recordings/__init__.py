@@ -26,6 +26,7 @@ from homeassistant.helpers.event import (
 )
 
 from .client import TuyaRecordingsAuthError, TuyaRecordingsClient
+from .storage_repairs import STORAGE_REPAIRS, StorageRepairMonitor, async_refresh_storage_repairs
 from .const import (
     CATALOG_SYNC_DAYS_PER_PASS,
     CATALOG_SYNC_STARTUP_DELAY,
@@ -243,6 +244,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_register_views(hass)
     await async_register_frontend(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    monitor = StorageRepairMonitor(hass, entry.entry_id, client)
+    hass.data[DOMAIN][entry.entry_id][STORAGE_REPAIRS] = monitor
+    monitor.start()
+    entry.async_on_unload(monitor.close)
     _async_schedule_media_sync(hass, entry)
     return True
 
@@ -325,6 +330,7 @@ async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None
         return
     client: TuyaRecordingsClient = entry_data["client"]
     await hass.async_add_executor_job(client.update_options, _entry_runtime_data(entry))
+    await async_refresh_storage_repairs(entry_data)
     _async_schedule_media_sync(hass, entry)
     if client.cloud_activity_paused:
         await async_pause_camera_work(hass, entry.entry_id)
@@ -367,6 +373,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
     entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if isinstance(entry_data, dict) and isinstance(entry_data.get("client"), TuyaRecordingsClient):
+        if monitor := entry_data.get(STORAGE_REPAIRS):
+            monitor.close()
         _async_cancel_media_sync_schedule(entry_data)
         await hass.async_add_executor_job(entry_data["client"].close)
         await async_pause_camera_work(hass, entry.entry_id)
@@ -613,6 +621,8 @@ def _async_schedule_media_sync(hass: HomeAssistant, entry: ConfigEntry) -> None:
                     async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry.entry_id)
             except Exception:
                 _LOGGER.exception("Local recording retention failed for %s", entry.entry_id)
+            finally:
+                await async_refresh_storage_repairs(entry_data)
         entry_data[DATA_LOCAL_RETENTION_SCHEDULE] = [
             async_track_time_interval(hass, _run_local_retention, MEDIA_SYNC_INTERVAL),
             async_call_later(hass, CATALOG_SYNC_STARTUP_DELAY, _run_local_retention),
@@ -946,6 +956,7 @@ async def _async_run_camera_work(hass: HomeAssistant, entry_id: str, reason: str
                     raise ConfigEntryAuthFailed("Tuya Recordings session expired") from exc
                 finally:
                     entry_data[DATA_MEDIA_SYNC_RUNNING] = False
+                    await async_refresh_storage_repairs(entry_data)
                 async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry_id)
             continue
 

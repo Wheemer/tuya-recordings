@@ -366,6 +366,7 @@ def test_official_tuya_camera_device_ids_come_from_tuya_camera_entities():
 
 
 def test_setup_prefers_persisted_native_app_camera_inventory(monkeypatch, tmp_path):
+    monkeypatch.setattr(integration, "StorageRepairMonitor", Mock())
     binary = "/custom ffmpeg/bin/ffmpeg"
     monkeypatch.setattr(integration, "get_ffmpeg_manager", lambda hass: SimpleNamespace(binary=binary))
     monkeypatch.setattr(integration, "_async_update_camera_repair_issues", lambda *args: None)
@@ -393,6 +394,7 @@ def test_setup_prefers_persisted_native_app_camera_inventory(monkeypatch, tmp_pa
     )
 
     assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
+    integration.StorageRepairMonitor.return_value.start.assert_called_once_with()
     assert integration.TuyaRecordingsClient.call_args.kwargs["ffmpeg_binary"] == binary
     integration.async_setup_camera_devices.assert_called_once_with(hass, entry, client)
     client.set_camera_inventory.assert_called_once_with(

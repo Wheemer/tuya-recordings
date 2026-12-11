@@ -82,5 +82,18 @@
     },
     "error": {}
   },
-  "issues": {}
+  "issues": {
+    "storage_low_space": {
+      "title": "Tuya Recordings cache storage is low on space",
+      "description": "The cache filesystem for `{storage_path}` has less than 1 GiB free, or its storage quota is full. Downloads cannot continue safely. Free space or select another storage path in the integration options. Existing recordings are not deleted by this warning, and camera playback is unchanged. This warning clears automatically after a successful local storage check."
+    },
+    "storage_unavailable": {
+      "title": "Tuya Recordings cache storage is unavailable",
+      "description": "The cache path `{storage_path}` is missing, is not a usable directory, or could not be accessed. Check the storage mount and configured path. The monitor does not create missing folders or delete recordings. This warning clears automatically when the storage becomes available again."
+    },
+    "storage_unwritable": {
+      "title": "Tuya Recordings cannot write to cache storage",
+      "description": "Home Assistant cannot write to `{storage_path}` or its video or thumbnail folders. Check directory permissions and whether the filesystem is mounted read-only. Existing recordings are not deleted by this warning. This warning clears automatically when write access is restored."
+    }
+  }
 }
