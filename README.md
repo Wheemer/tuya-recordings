@@ -213,6 +213,12 @@ other applications can still consume space. Cleanup continues independently.
 Thumbnails and MP4 finalization use Home Assistant's configured FFmpeg binary,
 including a custom `ffmpeg_bin`. No media transcoding is performed.
 
+Low disk space and unavailable or unwritable cache storage also appear under
+**Settings > System > Repairs**. Checks run locally after Sync and retention
+maintenance, on option changes, and every 15 minutes, even when camera activity
+is paused. Warnings clear automatically when storage recovers. These checks
+do not contact cameras or delete recordings.
+
 Use the trash icon on a cached recording to delete its local video and thumbnail.
 The catalog entry remains marked **Deleted locally**, and Sync will not download
 it again. **Allow download again** clears its deletion marker, making it eligible for a
