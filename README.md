@@ -2,7 +2,7 @@
 
 <img src="https://raw.githubusercontent.com/Wheemer/tuya-recordings/main/assets/forum-logo.png" alt="Tuya Recordings" width="520">
 
-[![HACS Custom](https://img.shields.io/badge/HACS-CUSTOM-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://github.com/hacs/integration)
+[![Marketplace Listed](https://img.shields.io/badge/MARKETPLACE-LISTED-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Wheemer&repository=tuya-recordings&category=integration)
 [![Home Assistant Custom Integration](https://img.shields.io/badge/HOME%20ASSISTANT-CUSTOM%20INTEGRATION-41BDF5?style=for-the-badge&logo=home-assistant&logoColor=white&labelColor=555555)](https://www.home-assistant.io/)
 [![Latest release](https://img.shields.io/github/v/release/Wheemer/tuya-recordings?include_prereleases&style=for-the-badge&logo=github&logoColor=white&label=RELEASE&labelColor=555555&color=22C55E)](https://github.com/Wheemer/tuya-recordings/releases)
 [![Downloads](https://img.shields.io/github/downloads/Wheemer/tuya-recordings/total?style=for-the-badge&logo=github&logoColor=white&label=DOWNLOADS&labelColor=555555&color=8A2BE2)](https://github.com/Wheemer/tuya-recordings/releases)
@@ -73,23 +73,26 @@ OpenAPI services and Tuya Cloud video storage are also not required.
 
 ## Installation
 
-### HACS
+### Marketplace
 
-1. Open **HACS** in Home Assistant.
-2. Search for **Tuya Recordings**.
-3. Download **Tuya Recordings** and restart Home Assistant when HACS asks.
-4. Go to **Settings > Devices & services > Add integration** and select
+Tuya Recordings is listed in the Home Assistant Marketplace catalog.
+No custom repository is needed.
+
+1. Go to **Settings > Marketplace** in Home Assistant. Accept the community
+   content warning if prompted.
+2. Search for **Tuya Recordings** and open its listing.
+3. Select **Install**, review the version, then confirm **Install**.
+4. Restart Home Assistant if the Marketplace asks.
+5. If setup does not open automatically, go to
+   **Settings > Devices & services > Add integration** and select
    **Tuya Recordings**.
-
-If the search does not find it, add
-`https://github.com/Wheemer/tuya-recordings` as a custom repository in
-the **Integration** category, then follow the download steps above.
-
-[![Open your Home Assistant instance and add this repository to HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Wheemer&repository=tuya-recordings&category=integration)
 
 ### Pre-releases
 
-When a prerelease is available, open **Settings > Devices & services > Entities**, find the disabled diagnostic **Pre-release** switch for the HACS Tuya Recordings repository, enable it, then turn it on. HACS will then offer the prerelease.
+To receive newer prereleases, go to **Settings > Devices & services >
+Marketplace** and open the **Tuya Recordings** repository device. Find its
+disabled **Pre-release** entity, enable the entity, then turn on the switch.
+The Marketplace will then offer newer prereleases for Tuya Recordings.
 
 ### Manual
 
