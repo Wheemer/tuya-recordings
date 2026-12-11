@@ -55,6 +55,8 @@ No Tuya Developer project or separate camera bridge is needed.
 Tuya Recordings is in the default Marketplace catalog. No custom repository
 is needed.
 
+[![Open in Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Wheemer&repository=tuya-recordings&category=integration)
+
 1. Open **Settings > Marketplace** in Home Assistant.
 2. Search for **Tuya Recordings** and open its listing.
 3. Select **Install**, review the version, and confirm. Accept the community
