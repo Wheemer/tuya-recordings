@@ -480,6 +480,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     let videoStarted = false;
     let videoPlaybackConfirmed = false;
     let videoRecords = 0;
+    let videoPresentationOffset = 0;
     let streamComplete = false;
     let segmentPosition = 0;
     let playbackError = null;
@@ -593,6 +594,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
           queuedAudio.splice(0);
           audioTimestampScaleHint = null;
           videoTimestampScaleHint = null;
+          videoPresentationOffset = 0;
           resetAudioTimeline();
           activeMediaEpoch = 0;
           sourceBuffer = null;
@@ -632,6 +634,10 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
             if (!activeMediaEpoch) return;
           }
           if (firstVideoTimestamp === null) firstVideoTimestamp = timestamp;
+          if (!videoRecords && videoPresentationOffset) {
+            sourceBuffer.mode = 'segments';
+            sourceBuffer.timestampOffset = -videoPresentationOffset;
+          }
           if (video.currentTime > 60 && sourceBuffer.buffered.length && sourceBuffer.buffered.start(0) < video.currentTime - 60) {
             const removed = once(sourceBuffer, 'updateend', signal);
             sourceBuffer.remove(0, video.currentTime - 60);
@@ -706,6 +712,12 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
             throw new Error('Camera ' + format + ' exceeded its buffered audio limit');
           }
           syncAac();
+        } else if (kind === 12) {
+          if (payload.length !== 8 || videoRecords) throw new Error('Camera video offset is invalid');
+          videoPresentationOffset = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getFloat64(0);
+          if (!Number.isFinite(videoPresentationOffset) || videoPresentationOffset < 0 || videoPresentationOffset > 60) {
+            throw new Error('Camera video offset is invalid');
+          }
         } else if (kind === 8) {
           if (payload.length !== 4) throw new Error('Camera video format is invalid');
           videoTimestampScaleHint = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0);

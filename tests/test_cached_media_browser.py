@@ -1,7 +1,7 @@
 """Exercise signed cache delivery through HA auth, HTTP views and a browser."""
 
 import asyncio
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 import subprocess
 import threading
@@ -24,6 +24,7 @@ from homeassistant.components.media_source.local_source import LocalSource, Loca
 from homeassistant.config_entries import ConfigEntries
 from homeassistant.helpers.http import HomeAssistantView, KEY_HASS
 from homeassistant.helpers import device_registry, entity_registry
+from homeassistant.util import dt as dt_util
 
 from custom_components.tuya_recordings.client import TuyaRecordingsClient
 from custom_components.tuya_recordings.const import DOMAIN
@@ -91,7 +92,7 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
         shutil.copyfile(client.thumbnail_path("fixture", 100, 103), client.thumbnail_path("fixture", start, start + 3))
     index = {"cameras": [{"devId": "fixture", "name": "Cached camera", "online": False,
                           "bridgeStatus": {"status": "not_responding"},
-                          "clips": [{"start": start, "end": start + 3, "date": date.today().isoformat()}
+                          "clips": [{"start": start, "end": start + 3, "date": dt_util.now().date().isoformat()}
                                     for start in (100, 200, 300, 400)]}]}
     monkeypatch.setattr(client, "cached_camera_index", lambda: index)
     camera_calls = []
@@ -286,10 +287,15 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                         connection: {sendMessagePromise: data => request('POST', '/fixture/sign', data)}
                       };
                     }""", {"token": token, "revision": state["revision"]})
-                    page.wait_for_function("""() => {
-                      const image = document.querySelector('tuya-recordings-panel').shadowRoot.querySelector('.thumb img');
-                      return image?.complete && image.naturalWidth > 0;
-                    }""", timeout=10000)
+                    try:
+                        page.wait_for_function("""() => {
+                          const image = document.querySelector('tuya-recordings-panel').shadowRoot.querySelector('.thumb img');
+                          return image?.complete && image.naturalWidth > 0;
+                        }""", timeout=10000)
+                    except Exception:
+                        print({"page_errors": errors, "panel": page.locator("tuya-recordings-panel").evaluate(
+                            "p => ({selectedDate:p.selectedDate, dates:p.camera?.dates})")})
+                        raise
                     page.locator("tuya-recordings-panel").locator('.clip[role="button"]').first.click()
                     page.wait_for_function("""() =>
                       document.querySelector('tuya-recordings-panel').shadowRoot.querySelector('video')?.currentTime > 0.2

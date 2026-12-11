@@ -127,8 +127,135 @@ class _ChunkWriter(io.RawIOBase):
         return len(data)
 
 
+def _hevc_reorder_depth(payload):
+    """Read the SPS sub-layer ordering limits (HEVC 7.3.2.2.1)."""
+    from .native_mux import _h264_nals
+    sps = next((nal for nal in _h264_nals(payload) if (nal[0] >> 1) & 63 == 33), None)
+    if sps is None:
+        raise ValueError("Native HEVC has no sequence parameter set")
+    rbsp = sps[2:].replace(b"\x00\x00\x03", b"\x00\x00")
+    if len(rbsp) > 65536:
+        raise ValueError("Native HEVC sequence parameter set exceeds bounds")
+    bits = int.from_bytes(rbsp, "big")
+    remaining = len(rbsp) * 8
+
+    def read(count):
+        nonlocal remaining
+        if count > remaining:
+            raise ValueError("Native HEVC sequence parameter set is truncated")
+        remaining -= count
+        return (bits >> remaining) & ((1 << count) - 1)
+
+    def ue():
+        zeros = 0
+        while read(1) == 0:
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("Native HEVC sequence parameter set exceeds bounds")
+        return (1 << zeros) - 1 + read(zeros)
+
+    read(4)
+    layers = read(3)
+    read(1)
+    read(96)  # general profile_tier_level
+    profiles = [(read(1), read(1)) for _ in range(layers)]
+    if layers:
+        read((8 - layers) * 2)
+    for profile, level in profiles:
+        if profile:
+            read(88)
+        if level:
+            read(8)
+    ue()  # sps_seq_parameter_set_id
+    chroma = ue()
+    if chroma == 3:
+        read(1)
+    ue()  # width
+    ue()  # height
+    if read(1):
+        for _ in range(4):
+            ue()
+    ue()  # bit_depth_luma_minus8
+    ue()  # bit_depth_chroma_minus8
+    ue()  # log2_max_pic_order_cnt_lsb_minus4
+    all_layers = read(1)
+    depths = []
+    for _ in range(0 if all_layers else layers, layers + 1):
+        buffering, reorder = ue(), ue()
+        ue()  # sps_max_latency_increase_plus1
+        if not 0 <= reorder <= buffering < 16:
+            raise ValueError("Native HEVC picture buffering exceeds bounds")
+        depths.append(reorder)
+    return max(depths)
+
+
+class _LivePictureOrder:
+    """Recover display order without encoding or retaining an entire recording."""
+
+    def __init__(self, source, first_packet):
+        self.depth = _hevc_reorder_depth(first_packet)
+        self.decoder = av.CodecContext.create("hevc", "r")
+        self.decoder.thread_count = 1
+        self.decoder.extradata = source.codec_context.extradata
+        self.times = {}
+        self.pictures = {}
+        self.count = self.rank = self.next = self.bytes = 0
+        self.interval = None
+
+    def push(self, payload, stamp, keyframe):
+        index = self.count
+        if index and stamp <= self.times[index - 1]:
+            raise ValueError("Native video timestamps are not increasing")
+        if index == 1:
+            self.interval = stamp - self.times[0]
+        self.times[index] = stamp
+        self.pictures[index] = [payload, keyframe, None]
+        self.count += 1
+        self.bytes += len(payload)
+        if len(self.pictures) > 64 or self.bytes > 32 * 1024 * 1024:
+            raise ValueError("Native HEVC picture-order buffer exceeds bounds")
+        packet = _owned_packet(payload)
+        packet.pts = index
+        packet.time_base = Fraction(1, 1000)
+        self._frames(self.decoder.decode(packet))
+
+    def _frames(self, frames):
+        for frame in frames:
+            index = frame.pts
+            if index not in self.pictures or self.pictures[index][2] is not None:
+                raise ValueError("Native HEVC picture order does not match its packets")
+            self.pictures[index][2] = self.times[self.rank]
+            self.rank += 1
+
+    def ready(self, *, final=False):
+        while self.next in self.pictures:
+            payload, keyframe, pts = self.pictures[self.next]
+            if pts is None or (self.interval is None and not final):
+                break
+            index = self.next
+            interval = self.interval or 40000
+            dts = (self.times[index - self.depth] if index >= self.depth
+                   else self.times[0] + (index - self.depth) * interval)
+            if pts < dts:
+                raise ValueError("Native HEVC picture exceeds its declared reorder depth")
+            del self.pictures[index]
+            self.bytes -= len(payload)
+            self.next += 1
+            yield payload, keyframe, pts, dts
+            for old in list(self.times):
+                if old < min(self.rank, self.next - self.depth, self.count - 1):
+                    del self.times[old]
+
+    def finish(self):
+        self._frames(self.decoder.decode(None))
+        if self.rank != self.count:
+            raise ValueError("Native HEVC decoder did not return every picture")
+
+
 class TimestampedVideoMuxer:
-    """Copy timestamped H264 access units into live fMP4 fragments."""
+    """Copy timestamped video access units into live fMP4 fragments."""
+
+    picture_order = None
 
     def __init__(self, first_packet, callback, *, video_codec="h264"):
         self.origin = None
@@ -138,9 +265,12 @@ class TimestampedVideoMuxer:
         self.source = av.open(io.BytesIO(first_packet), format=video_codec)
         self.writer = _ChunkWriter(callback)
         self.target = None
+        self.picture_order = None
         try:
             if self.source.streams.video[0].codec_context.has_b_frames:
-                raise ValueError("Native recording has B frames but no decode timestamps")
+                if video_codec != "hevc":
+                    raise ValueError("Native recording has B frames but no decode timestamps")
+                self.picture_order = _LivePictureOrder(self.source.streams.video[0], first_packet)
             self.target = av.open(self.writer, "w", format="mp4", buffer_size=1024,
                 options={"movflags": "frag_every_frame+empty_moov+default_base_moof", "flush_packets": "1"})
             self.stream = self.target.add_stream_from_template(self.source.streams.video[0])
@@ -159,14 +289,22 @@ class TimestampedVideoMuxer:
         stamp = Fraction(timestamp, scale)
         if self.origin is None:
             self.origin = stamp
+        pts = round((stamp - self.origin) * 1_000_000)
+        if self.picture_order is not None:
+            self.picture_order.push(payload, pts, keyframe)
+            for data, key, presentation, decode in self.picture_order.ready():
+                self._push_packet(data, presentation, decode, key)
+            return
+        self._push_packet(payload, pts, pts, keyframe)
+
+    def _push_packet(self, payload, pts, dts, keyframe):
         packet = _owned_packet(payload)
         packet.stream = self.stream
         packet.is_keyframe = bool(keyframe)
         packet.time_base = Fraction(1, 1_000_000)
-        pts = round((stamp - self.origin) * 1_000_000)
-        packet.pts = packet.dts = pts
+        packet.pts, packet.dts = pts, dts
         if self.pending is not None:
-            interval = pts - self.pending_pts
+            interval = dts - self.pending_pts
             if interval <= 0:
                 raise ValueError("Native video timestamps are not increasing")
             if interval > 0x7fffffff:
@@ -174,9 +312,27 @@ class TimestampedVideoMuxer:
             self.pending.duration = self.interval = interval
             self.target.mux(self.pending)
         self.pending = packet
-        self.pending_pts = pts
+        self.pending_pts = dts
+
+    @property
+    def presentation_offset(self):
+        # Fragmented MP4 has an unsigned decode-time origin. MSE subtracts
+        # this initial decode lead so the first picture and camera audio align.
+        return (self.picture_order.depth * (self.picture_order.interval or 40000) / 1_000_000
+                if self.picture_order is not None else 0)
 
     def close(self, *, flush=True):
+        try:
+            if flush and self.target is not None and self.picture_order is not None:
+                self.picture_order.finish()
+                for data, key, pts, dts in self.picture_order.ready(final=True):
+                    self._push_packet(data, pts, dts, key)
+        except BaseException as error:
+            try:
+                self.close(flush=False)
+            except Exception as cleanup_error:
+                error.add_note(f"HEVC cleanup also failed: {type(cleanup_error).__name__}")
+            raise
         target, self.target = self.target, None
         if not flush:
             self.writer.enabled = False
@@ -191,6 +347,7 @@ class TimestampedVideoMuxer:
         finally:
             self.source.close()
             self.writer.enabled = False
+            self.picture_order = None
 
 
 class TimestampedAacMuxer(TimestampedVideoMuxer):
