@@ -16,7 +16,7 @@ PLATFORMS = [
 MANUFACTURER = "Tuya"
 SIGNAL_RECORDINGS_UPDATED = f"{DOMAIN}_recordings_updated"
 MEDIA_SYNC_INTERVAL = timedelta(minutes=15)
-MEDIA_SYNC_STARTUP_DELAY = 5 * 60
+MEDIA_SYNC_STARTUP_DELAY = 30
 # Catalog refreshes only request the recording index. They never open clip
 # playback, download media, or render thumbnails. Keep them regular enough for
 # the timeline to remain current while the shared camera queue stays serial.

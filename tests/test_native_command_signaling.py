@@ -521,6 +521,8 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
             class UnavailableLan:
                 diagnostics = "fixture unavailable before query"
                 def __init__(self, **kwargs): pass
+                def configure_offer_metadata(self, **kwargs): pass
+                async def async_send_offer(self, *args): pass
                 async def async_connect(self):
                     if not lan_after_wake or "wake" not in events:
                         raise playback.NativeLanUnavailableError("fixture sleeping LAN")
@@ -1098,7 +1100,7 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
         assert session._command is None and session._command_task is None
         if lan_key_reconnect:
             assert len(opened) == len(closed) == 1
-            assert writes == [3, 5, 7]
+            assert writes == [3, 5, 7, 32]
 
 
 @pytest.mark.asyncio
@@ -1352,6 +1354,27 @@ async def test_tcp_closure_reason_is_preserved_without_reconnect(mode, reason):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             await c.async_close()
+
+
+@pytest.mark.asyncio
+async def test_handshake_return_cannot_resurrect_closed_tcp():
+    c = command(lambda _: None)
+
+    class ClosedAtHandshake:
+        async def async_connect(self):
+            c._on_tcp_closed(ConnectionError("peer closed after handshake"))
+
+        async def async_close(self):
+            pass
+
+    c._connection = ClosedAtHandshake()
+    try:
+        await c.start(lambda: asyncio.sleep(0), tcp=True)
+        assert c._tcp_closed and not c._tcp_ready
+        assert c._state != "tcp_signaling_ready"
+        assert c._tcp_attempts == 1
+    finally:
+        await c.async_close()
 
 
 @pytest.mark.asyncio

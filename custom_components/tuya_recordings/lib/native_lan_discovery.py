@@ -11,6 +11,12 @@ from contextlib import ExitStack
 import tinytuya
 from tinytuya.scanner import get_ip_to_broadcast
 
+# GwBroadcastMonitorService offsets subnet discovery by three seconds;
+# native SendBroadcast sleeps 6000ms between sends, not before stopping.
+_BROADCAST_INTERVAL = 6.0
+_DISCOVERY_WINDOW = 12.0
+_SUBNET_OFFSET = 3.0
+
 
 def _lan_interface(address: str):
     """Resolve the concrete Linux interface and subnet; never fall back wide."""
@@ -85,14 +91,22 @@ def find_lan_device(device_id: str) -> dict:
         if not listeners:
             raise OSError("No interface-scoped LAN discovery listener could be opened")
         start = time.monotonic()
-        subnet_sent = False
+        limited_round = 1
+        subnet_round = 0
         received = 0
         while received < 512:
             elapsed = time.monotonic() - start
-            if elapsed >= 6:
+            if elapsed >= _DISCOVERY_WINDOW:
                 break
-            if not subnet_sent and elapsed >= 3:
-                subnet_sent = True
+            if elapsed >= limited_round * _BROADCAST_INTERVAL:
+                limited_round += 1
+                for sender, payload, _broadcast in senders:
+                    try:
+                        sender.sendto(payload, ("255.255.255.255", 7000))
+                    except OSError:
+                        pass
+            if elapsed >= _SUBNET_OFFSET + subnet_round * _BROADCAST_INTERVAL:
+                subnet_round += 1
                 for sender, payload, broadcast in senders:
                     if broadcast == "255.255.255.255":
                         continue
@@ -100,7 +114,7 @@ def find_lan_device(device_id: str) -> dict:
                         sender.sendto(payload, (broadcast, 7000))
                     except OSError:
                         pass
-            delay = min(6 - elapsed, 0.25)
+            delay = min(_DISCOVERY_WINDOW - elapsed, 0.25)
             ready, _, _ = select.select(listeners, (), (), delay)
             for listener in ready:
                 raw, peer = listener.recvfrom(65536)

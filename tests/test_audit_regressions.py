@@ -146,14 +146,14 @@ def test_inventory_availability_gates_only_fresh_automatic_work(monkeypatch, tmp
     assert gateway.device_connection_inventory_data.call_count == 1
 
 
-def test_inventory_refresh_rotates_backend_once_and_closes_gateway(monkeypatch):
+def test_inventory_refresh_rotates_backend_once_and_closes_gateway(monkeypatch, caplog):
     from unittest.mock import Mock
     import custom_components.tuya_recordings.client as module
 
     gateway = Mock()
     gateway.device_connection_inventory_data.return_value = (
         {"new-camera": "new-key"}, {"new-camera": "2.3"},
-        [{"devId": "new-camera", "category": "sp", "name": "Camera"}],
+        [{"devId": "new-camera", "category": "sp", "name": "Camera", "productId": "fixture-product"}],
     )
     factory = Mock(return_value=gateway)
     monkeypatch.setattr(module, "NativeAppGatewayClient", factory)
@@ -162,9 +162,14 @@ def test_inventory_refresh_rotates_backend_once_and_closes_gateway(monkeypatch):
     monkeypatch.setattr(module, "build_recordings_backend", build)
     client = TuyaRecordingsClient({"cloud_activity_paused": False}, recordings_backend=old)
     session = {"device_fingerprint": "fingerprint"}
-    updates = client.refresh_inventory({
-        "native_app_session": session, "device_protocol_versions": {"new-camera": "2.2", "removed": "2.1"},
-    })
+    with caplog.at_level("INFO"):
+        updates = client.refresh_inventory({
+            "native_app_session": session, "device_protocol_versions": {"new-camera": "2.2", "removed": "2.1"},
+        })
+    assert "product_id='fixture-product'" in caplog.text
+    assert "camera_name='Camera'" in caplog.text
+    assert "category='sp'" in caplog.text
+    assert "new-key" not in caplog.text
     gateway.device_connection_inventory_data.assert_called_once_with(session, refresh_protocols=True)
     assert updates["device_protocol_versions"] == {"new-camera": "2.3"}
     assert build.call_args.args[0]["device_protocol_versions"] == {"new-camera": "2.3"}

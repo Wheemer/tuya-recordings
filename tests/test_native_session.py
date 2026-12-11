@@ -227,6 +227,15 @@ def test_playback_catalog_v3_uses_the_apk_capability_bit():
     assert config.playback_catalog_version == 2
 
 
+@pytest.mark.parametrize("bits,expected", [(0, False), (1, False), (2, True), (3, True), (0xF87, True)])
+def test_native_download_uses_the_apk_panel_capability_bit(bits, expected):
+    config = normalize_camera_info(
+        "dev123", camera_info(skill=json.dumps({"localStorage": bits})),
+        local_key="local-key", trace_id="trace-download",
+    )
+    assert config.native_download_supported is expected
+
+
 def test_playback_mode_uses_the_apk_local_storage_capability_bit():
     base = normalize_camera_info(
         "dev123",

@@ -11,7 +11,7 @@ import tinytuya
 from custom_components.tuya_recordings.lib import native_lan_discovery as module
 
 
-@pytest.mark.parametrize("reply_on", ["limited", "subnet", "silent"])
+@pytest.mark.parametrize("reply_on", ["limited", "subnet", "limited_retry", "subnet_retry", "silent"])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_apk_discovery_requests_and_strict_identity(monkeypatch, reply_on, legacy, bind_denied=False):
     clock = [0.0]
@@ -48,8 +48,9 @@ def test_apk_discovery_requests_and_strict_identity(monkeypatch, reply_on, legac
             assert decoded.crc_good and decoded.cmd == 37
             assert json.loads(decoded.payload) == {"ip": "192.168.4.2", "from": "app"}
             sent.append((clock[0], destination))
-            wanted = "255.255.255.255" if reply_on == "limited" else "192.168.4.255"
-            if reply_on != "silent" and destination[0] == wanted and not returned:
+            wanted = "255.255.255.255" if reply_on.startswith("limited") else "192.168.4.255"
+            earliest = (6 if reply_on.startswith("limited") else 9) if reply_on.endswith("retry") else 0
+            if reply_on != "silent" and destination[0] == wanted and not returned and clock[0] >= earliest:
                 returned = True
                 damaged = bytearray(response("camera"))
                 damaged[-8] ^= 1
@@ -81,7 +82,11 @@ def test_apk_discovery_requests_and_strict_identity(monkeypatch, reply_on, legac
     assert sent[0] == (0, ("255.255.255.255", 7000))
     if reply_on != "limited":
         assert sent[1] == (3, ("192.168.4.255", 7000))
-    assert len(sent) <= 2 and clock[0] <= 6
+    assert len(sent) <= 4 and clock[0] <= 12
+    if reply_on in {"limited_retry", "subnet_retry", "silent"}:
+        assert sent[2] == (6, ("255.255.255.255", 7000))
+    if reply_on in {"subnet_retry", "silent"}:
+        assert sent[3] == (9, ("192.168.4.255", 7000))
     assert all(sock.closed for sock in sockets)
     assert all(sock.address[0] not in ("", "0.0.0.0") for sock in sockets)
 

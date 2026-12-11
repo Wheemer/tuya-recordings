@@ -1135,9 +1135,17 @@ class NativeRelayRuntimeSession:
         sink = NativePlaybackEventSink(event_handler, protocol=self.protocol)
         started = False
         download_version = getattr(playback, "download_device_version", None)
-        download = request.native_download and download_version is not None and (
+        download = request.native_download and self.config.native_download_supported and download_version is not None and (
             not request.encrypted or (download_version[0] >= 1 and download_version[1] > 1)
         )
+        if request.native_download:
+            _LOGGER.debug(
+                "Native recording transfer route: dev=%s local_storage=%s "
+                "download_supported=%s device_version=%s encrypted=%s route=%s",
+                self.config.dev_id, self.config.local_storage,
+                self.config.native_download_supported, download_version, request.encrypted,
+                "dedicated_download" if download else "sd_playback",
+            )
         try:
             operation = (
                 playback.start_download(start=request.start, end=request.end, extended=request.encrypted)

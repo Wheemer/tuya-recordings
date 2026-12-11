@@ -64,31 +64,25 @@ def test_diagnostics_expose_camera_work_state():
     assert result["runtime"]["recording_trigger_listener"] is True
 
 
-def test_diagnostics_use_optional_tuya_sd_metadata_for_exact_camera_ids():
-    def device(schema, status):
-        return SimpleNamespace(status_range=schema, status=status)
+def test_diagnostics_use_public_sources_for_exact_camera_ids(monkeypatch):
+    import custom_components.tuya_recordings.diagnostics as module
 
-    devices = {
-        "camera": device({"sd_status": object()}, {"sd_status": 0}),
-        "schema-only": device({"sd_status": object()}, {"sd_status": True}),
-        "value-only": device({}, {"sd_status": 5}),
-        "unrelated": device({"sd_status": object()}, {"sd_status": 1}),
-    }
-    loaded = SimpleNamespace(runtime_data=SimpleNamespace(manager=SimpleNamespace(device_map=devices)))
+    sources = {"event.first": "camera", "event.second": "camera", "event.other": "unrelated"}
+    monkeypatch.setattr(module, "tuya_camera_event_entities", lambda _: list(sources))
+    monkeypatch.setattr(module, "tuya_notification_source", lambda _, entity: sources[entity])
     entry = SimpleNamespace(entry_id="entry", data={
         **FakeEntry.data,
-        CONF_DEVICE_INVENTORY: dict.fromkeys(("camera", "schema-only", "value-only", "missing"), "Camera"),
+        CONF_DEVICE_INVENTORY: {"camera": "Camera", "missing": "Missing"},
     })
     hass = FakeHass()
-    hass.config_entries = SimpleNamespace(async_entries=lambda domain: (
-        [SimpleNamespace(), loaded, loaded] if domain == "tuya" else []
-    ))
+    def forbidden(*args):
+        raise AssertionError("Diagnostics must not inspect another integration's runtime")
+    hass.config_entries = SimpleNamespace(async_entries=forbidden, async_loaded_entries=forbidden)
     result = asyncio.run(async_get_config_entry_diagnostics(hass, entry))
-    assert result["runtime"]["official_tuya_sd_status"] == {
-        "matched_cameras": 3,
-        "schema_advertises_sd_status": 2,
-        "cached_integer_sd_status": 2,
+    assert result["runtime"]["official_tuya_notifications"] == {
+        "matched_cameras": 1,
+        "notification_entities": 2,
     }
-    hass.config_entries.async_entries = lambda _domain: []
+    sources.clear()
     result = asyncio.run(async_get_config_entry_diagnostics(hass, entry))
-    assert set(result["runtime"]["official_tuya_sd_status"].values()) == {0}
+    assert set(result["runtime"]["official_tuya_notifications"].values()) == {0}

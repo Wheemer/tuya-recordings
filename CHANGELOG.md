@@ -1,5 +1,35 @@
 # Changelog
 
+## Tuya Recordings v0.4.17 (2026-12-10)
+
+- Add HEVC video and Opus audio support, correct AAC packet handling, and preserve genuinely video-only recordings. Browser playback depends on codec support.
+- Use supported native SD download routes for Media Sync, retaining the playback-based route for cameras without native-download capability.
+- Continue automatic Sync in bounded passes without repeated manual refreshes or redundant catalog scans. Resume eligible work after cooldown while retaining camera safety limits.
+- Correct LAN signaling, discovery timing, and connection-close handling.
+- Remove dependencies on private core Tuya internals. Preserve notification sensors through public entity state changes.
+- Keep media browsing and sensor updates free of blocking cache, thumbnail, and timezone file access on Home Assistant's event loop.
+- Update HACS installation instructions.
+
+## Tuya Recordings v0.4.17-7 (2026-12-10)
+
+- Respect the camera's advertised native-download capability when selecting Media Sync's transfer method. Retain SD-playback recording for cameras without that capability, rather than forcing a dedicated download command.
+- Handle explicit native download rejection replies immediately instead of waiting for a media timeout.
+- Improve diagnostics for camera identity, negotiated download version, command selection, setup replies, incoming download data, and completion.
+
+## Tuya Recordings v0.4.17-6 (2026-12-10)
+
+- Start automatic Media Sync 30 seconds after integration setup instead of five minutes. Keep the recurring 15-minute interval and camera safety limits unchanged.
+
+## Tuya Recordings v0.4.17-5 (2026-12-10)
+
+- Match the APK's LAN offer and candidate dispatch when an existing LAN signaling connection accompanies MQTT. Previously that LAN connection only listened for replies.
+- Correct LAN discovery timing: the APK's six-second interval is a resend interval, not a discovery timeout. Allow two bounded discovery cycles, retaining packet validation and camera safety limits.
+
+## Tuya Recordings v0.4.17-4 (2026-12-10)
+
+- Prevent a timed-out Media Sync download from repeatedly blocking the queue. Remember the failed recording for cooldown and let other recordings progress on subsequent bounded passes.
+- Show failed downloads and camera-cooldown deferrals separately from recordings awaiting download.
+
 ## Tuya Recordings v0.4.17-3 (2026-12-07)
 
 - Media Sync uses the camera's native SD download protocol when the negotiated version supports it, including the encrypted download route on newer cameras. Timeline playback is unchanged.
