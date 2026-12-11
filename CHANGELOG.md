@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Play uncached HEVC recordings with reordered pictures without transcoding. Recover picture order from the decoder, respect the SPS buffering limits, and align the fragmented MP4 decode lead with browser video and audio.
+
 ## Tuya Recordings v0.4.17 (2026-12-10)
 
 - Add HEVC video and Opus audio support, correct AAC packet handling, and preserve genuinely video-only recordings. Browser playback depends on codec support.

@@ -93,6 +93,7 @@ BROWSER_STREAM_VIDEO_FORMAT = 8
 BROWSER_STREAM_CAMERA_CLOCK = 9
 BROWSER_STREAM_VIDEO_CODEC = 10
 BROWSER_STREAM_AUDIO_OPUS_MP4 = 11
+BROWSER_STREAM_VIDEO_OFFSET = 12
 _BROWSER_STREAM_HEADER = struct.Struct(">BQI")
 _BROWSER_STREAM_SEGMENT = struct.Struct(">IQ")
 _BROWSER_STREAM_AUDIO_FORMAT = struct.Struct(">IB")
@@ -680,6 +681,7 @@ class NativePlaybackBrowserStreamMuxer:
     _hevc_parameter_sets: bytes = field(default=b"", init=False, repr=False)
     _video_codec: str = field(default="", init=False, repr=False)
     _packet_video: Any = field(default=None, init=False, repr=False)
+    _video_offset_announced: bool = field(default=False, init=False, repr=False)
     _video_info: dict = field(default_factory=dict, init=False, repr=False)
     _packet_audio: Any = field(default=None, init=False, repr=False)
     _audio_codec: str = field(default="", init=False, repr=False)
@@ -716,6 +718,7 @@ class NativePlaybackBrowserStreamMuxer:
         self._first_video_timestamp = 0
         self._audio_format = None
         self._announced = False
+        self._video_offset_announced = False
         self._h264_parameter_sets = b""
         self._hevc_parameter_sets = b""
         self._video_codec = ""
@@ -1011,6 +1014,11 @@ class NativePlaybackBrowserStreamMuxer:
         self._video_bytes += len(data)
 
     def _emit_video_chunk(self, chunk):
+        if not self._video_offset_announced:
+            self._video_offset_announced = True
+            offset = self._packet_video.presentation_offset if self._packet_video is not None else 0
+            if offset:
+                self._emit_record(BROWSER_STREAM_VIDEO_OFFSET, 0, struct.pack(">d", offset))
         self._output_bytes += len(chunk)
         self._emit_record(BROWSER_STREAM_VIDEO, self._first_video_timestamp, chunk)
 

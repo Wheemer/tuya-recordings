@@ -774,7 +774,7 @@ def test_g711_browser_keeps_playing_across_fragment_clock_reset(tmp_path, encode
 
 @pytest.mark.parametrize("jump", [0, 69000, -50000, 3_377_270.4])
 @pytest.mark.parametrize("rate,channels,audio_offset", [(8000, 1, 0), (16000, 2, 240)])
-def test_aac_live_player_decodes_audio_seeks_and_releases(tmp_path, encoded_video, rate, channels, audio_offset, jump):
+def test_aac_live_player_decodes_audio_seeks_and_releases(tmp_path, encoded_video, rate, channels, audio_offset, jump, video_shift=0):
     audio_path = tmp_path / "live.aac"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                     f"sine=frequency=500:sample_rate={rate}:duration=4",
@@ -797,6 +797,32 @@ def test_aac_live_player_decodes_audio_seeks_and_releases(tmp_path, encoded_vide
                 event["payload"]["info"].update(sampleRate=rate, channels=channels)
             muxer.handle_event(event)
         assert muxer._proc is None
+    if video_shift:
+        video_bytes = bytearray(b"".join(chunk[13:] for chunk in chunks if chunk[0] == 1))
+        with av.open(io.BytesIO(video_bytes)) as source:
+            ticks = round(video_shift / source.streams.video[0].time_base)
+
+        def shift_boxes(start, end):
+            while start < end:
+                size, kind = struct.unpack_from(">I4s", video_bytes, start)
+                assert 8 <= size <= end - start
+                if kind in {b"moof", b"traf"}:
+                    shift_boxes(start + 8, start + size)
+                elif kind == b"tfdt":
+                    fmt = ">Q" if video_bytes[start + 8] else ">I"
+                    stamp = struct.unpack_from(fmt, video_bytes, start + 12)[0]
+                    struct.pack_into(fmt, video_bytes, start + 12, stamp + ticks)
+                start += size
+        shift_boxes(0, len(video_bytes))
+        adjusted = []
+        for chunk in chunks:
+            if chunk[0] != 1:
+                adjusted.append(chunk)
+            elif video_bytes:
+                adjusted.append(struct.pack(">BQI", 12, 0, 8) + struct.pack(">d", video_shift))
+                adjusted.append(chunk[:9] + struct.pack(">I", len(video_bytes)) + video_bytes)
+                video_bytes = bytearray()
+        chunks = adjusted
     stream = b"".join(chunks)
     # Verify the AAC payloads survived the native remux byte-for-byte.
     aac_bytes = b"".join(chunk[13:] for chunk in chunks[1:] if chunk[0] == 7)
@@ -863,6 +889,8 @@ def test_aac_live_player_decodes_audio_seeks_and_releases(tmp_path, encoded_vide
                     print(media_errors)
                     raise
                 assert page.evaluate("(offset) => Math.abs(audios.at(-1).currentTime + offset - document.querySelector('video').currentTime)", audio_offset / 1000) < 0.3
+                if video_shift:
+                    assert page.locator("video").evaluate("v => v.buffered.start(0)") == pytest.approx(0, abs=0.001)
                 page.evaluate("""() => {
                     const video = document.querySelector('video');
                     Object.defineProperty(video, 'readyState', {configurable:true, value:1});
@@ -889,6 +917,12 @@ def test_aac_live_player_decodes_audio_seeks_and_releases(tmp_path, encoded_vide
         server.shutdown()
         server.server_close()
         thread.join(2)
+
+
+def test_browser_decode_lead_keeps_audio_aligned_after_restart(tmp_path, encoded_video):
+    test_aac_live_player_decodes_audio_seeks_and_releases(
+        tmp_path, encoded_video, 8000, 1, 0, 0, video_shift=0.3,
+    )
 
 
 @pytest.mark.parametrize("packet", [b"", b"\xff\xf1", b"\xff\xf1" + b"\x00" * 5])

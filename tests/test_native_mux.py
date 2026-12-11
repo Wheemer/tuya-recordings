@@ -1,4 +1,5 @@
 import io
+import struct
 import subprocess
 
 import av
@@ -51,9 +52,11 @@ def media_info(codec_name, codec_id, *, frame_no=1, key_frame=False, sample_rate
 @pytest.mark.parametrize("audio_codec, codec_id, stream_codec", [
     ("g711u", 133, "pcm_mulaw"), ("g711a", 132, "pcm_alaw"), ("opus", 86076, "opus"),
 ])
-def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec):
+@pytest.mark.parametrize("bframes,pyramid", [(0, 0), (3, 0), (8, 0), (3, 1), (8, 1)])
+def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec, bframes, pyramid):
     from custom_components.tuya_recordings.lib.native_mux import (
         BROWSER_STREAM_VIDEO_CODEC,
+        BROWSER_STREAM_VIDEO_OFFSET,
         BROWSER_STREAM_AUDIO_G711U,
         BROWSER_STREAM_AUDIO_G711A,
         BROWSER_STREAM_AUDIO_OPUS_MP4,
@@ -67,15 +70,28 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     from custom_components.tuya_recordings.lib.native_playback import NativePlaybackEventAudit
 
     command = [
-        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=160x96:rate=10",
-        "-frames:v", "5", "-c:v", "libx265", "-threads", "1",
-        "-x265-params", "pools=none:frame-threads=1:bframes=0:repeat-headers=1:log-level=error",
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10",
+        "-frames:v", "25", "-c:v", "libx265", "-threads", "1",
+        "-x265-params", f"pools=none:frame-threads=1:bframes={bframes}:b-adapt=0:b-pyramid={pyramid}:keyint=10:open-gop=0:repeat-headers=1:log-level=error",
         "-f", "hevc", "pipe:1",
     ]
     raw = subprocess.run(command, capture_output=True, check=True, timeout=15).stdout
     with av.open(io.BytesIO(raw), format="hevc") as source:
         packets = [bytes(packet) for packet in source.demux(video=0) if packet.size]
-    assert len(packets) == 5
+    assert len(packets) == 25
+    def pictures(source):
+        import hashlib
+        values = []
+        for frame in source.decode(video=0):
+            rgb = frame.reformat(format="rgb24")
+            plane = rgb.planes[0]
+            raw_pixels = bytes(plane)
+            values.append(hashlib.sha256(b"".join(
+                raw_pixels[y * plane.line_size:y * plane.line_size + rgb.width * 3]
+                for y in range(rgb.height))).hexdigest())
+        return values
+    with av.open(io.BytesIO(raw), format="hevc") as source:
+        expected_pictures = pictures(source)
     audio_payload = b"\xff\x99\x19\x7f" * 200
     if audio_codec == "opus":
         ogg = subprocess.check_output([
@@ -132,7 +148,7 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     with av.open(path) as output:
         assert output.streams.video[0].codec_context.name == "hevc"
         assert output.streams.audio[0].codec_context.name == stream_codec
-        assert len(list(output.decode(video=0))) == 5
+        assert pictures(output) == expected_pictures
     with av.open(path) as output:
         assert any(any(bytes(plane)) for frame in output.decode(audio=0) for plane in frame.planes)
     records = [(chunk[0], chunk[13:]) for chunk in chunks if len(chunk) >= 13]
@@ -146,7 +162,12 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
     fmp4 = b"".join(data for kind, data in records if kind == BROWSER_STREAM_VIDEO)
     with av.open(io.BytesIO(fmp4)) as output:
         assert output.streams.video[0].codec_context.codec_tag == "hvc1"
-        assert len(list(output.decode(video=0))) == 5
+        assert pictures(output) == expected_pictures
+    with av.open(io.BytesIO(fmp4)) as output:
+        times = [float(frame.pts * frame.time_base) for frame in output.decode(video=0)]
+        offsets = [struct.unpack(">d", data)[0] for kind, data in records if kind == BROWSER_STREAM_VIDEO_OFFSET]
+        assert len(offsets) == int(bool(bframes))
+        assert [t - (offsets[0] if offsets else 0) for t in times] == pytest.approx([i / 10 for i in range(25)], abs=0.001)
 
     with NativePlaybackInteractiveBrowserMuxer(timeline_chunks.append) as timeline:
         for generation, position in ((1, 100), (2, 300), (3, 200)):
