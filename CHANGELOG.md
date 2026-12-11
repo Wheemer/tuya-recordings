@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Tuya Recordings v0.4.18 (2026-12-10)
 
 - Allow completed video-only uncached playback without weakening detection of lost audio. Keep thumbnail errors and cooldowns from blocking Media Sync, and apply pacing between successful transfers.
 - Retry interrupted person-marker refreshes, rebind renamed notification sources without replacing existing sensors, and refresh frontend asset URLs on integration reload.
