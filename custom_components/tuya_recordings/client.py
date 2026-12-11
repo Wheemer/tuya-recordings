@@ -1677,6 +1677,7 @@ class TuyaRecordingsClient:
             failed_cameras: set[str] = set()
             skipped_stalls: set[str] = set()
             busy_cameras: set[str] = set()
+            transfer_attempted = False
             for position, (dev_id, clip) in enumerate(clips, start=1):
                 check_cancelled()
                 if deadline.is_set():
@@ -1697,7 +1698,13 @@ class TuyaRecordingsClient:
                 output_path = self.clip_path(dev_id, start, end)
                 if _mp4_ready(output_path):
                     self._local_policy().remember(local_clip_key(dev_id, start, end))
-                    self.ensure_thumbnail(dev_id, start, end)
+                    try:
+                        self.ensure_thumbnail(dev_id, start, end)
+                    except (CameraWorkCancelled, CameraWorkBusy, TuyaRecordingsAuthError):
+                        raise
+                    except Exception as exc:
+                        LOGGER.warning("Could not render cached recording thumbnail for %s %s-%s: %s",
+                                       dev_id, start, end, exc)
                     failures_changed |= self._media_failures.pop(key, None) is not None
                     result["skipped"] += 1
                     continue
@@ -1719,9 +1726,13 @@ class TuyaRecordingsClient:
                 ):
                     result["skipped"] += 1
                     continue
-                if attempts and MEDIA_SYNC_INTER_ATTEMPT_DELAY > 0:
+                if transfer_attempted and MEDIA_SYNC_INTER_ATTEMPT_DELAY > 0:
                     time.sleep(MEDIA_SYNC_INTER_ATTEMPT_DELAY)
                 check_cancelled()
+                if deadline.is_set():
+                    result["yielded"] = True
+                    break
+                transfer_attempted = True
                 self._set_media_sync_status("running", **{key: result[key] for key in ("downloaded", "skipped", "failed")},
                                            current={"dev_id": dev_id, "start": start, "end": end,
                                                     "position": position, "total": len(desired_clips)})
@@ -2077,8 +2088,8 @@ class TuyaRecordingsClient:
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             write_catalog(self._cache_path, payload)
-        except OSError:
-            pass
+        except OSError as exc:
+            LOGGER.warning("Could not persist Tuya recording catalog; keeping the in-memory index: %s", exc)
 
     def _store_media_failures(self) -> None:
         with self._cache_write_lock:

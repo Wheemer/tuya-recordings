@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Allow completed video-only uncached playback without weakening detection of lost audio. Keep thumbnail errors and cooldowns from blocking Media Sync, and apply pacing between successful transfers.
+- Retry interrupted person-marker refreshes, rebind renamed notification sources without replacing existing sensors, and refresh frontend asset URLs on integration reload.
+- Report failed catalog persistence, document browser codec requirements and video zoom controls, and add npm dependency updates.
 - Play uncached HEVC recordings with reordered pictures without transcoding. Recover picture order from the decoder, respect the SPS buffering limits, and align the fragmented MP4 decode lead with browser video and audio.
 
 ## Tuya Recordings v0.4.17 (2026-12-10)

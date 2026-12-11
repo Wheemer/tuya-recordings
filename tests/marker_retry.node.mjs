@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+
+globalThis.HTMLElement = class {};
+const elements = new Map();
+globalThis.customElements = {get: name => elements.get(name), define: (name, element) => elements.set(name, element)};
+let expire;
+globalThis.window = {setTimeout: callback => { expire = callback; return 1; }, clearTimeout: () => {}};
+const source = await readFile(new URL('../custom_components/tuya_recordings/frontend/panel.js', import.meta.url));
+await import(`data:text/javascript;base64,${source.toString('base64')}`);
+const panel = Object.create(elements.get('tuya-recordings-panel').prototype);
+Object.assign(panel, {selectedAccount:'account', selectedCamera:'camera', selectedDate:'2026-12-10',
+  selectedClip:{}, isConnected:true, dataLoadRevision:1, data:{notification_refresh_pending:true, catalog_refresh_pending:true}});
+panel._hass = {callApi: async () => { throw new Error('Transient HTTP failure'); }};
+panel.debugPlayback = () => {};
+let retries = 0;
+panel.scheduleCatalogRefresh = () => { retries++; };
+await panel.refreshActiveMarkers();
+assert.equal(retries, 1);
+panel._hass.callApi = () => new Promise(() => {});
+const hung = panel.refreshActiveMarkers();
+expire();
+await hung;
+assert.equal(retries, 2);
+let finish;
+panel._hass.callApi = () => new Promise(resolve => { finish = resolve; });
+const stale = panel.refreshActiveMarkers();
+panel.selectedCamera = 'other';
+finish({cameras:[]});
+await stale;
+assert.equal(retries, 2, 'Superseded requests must not restart the old marker poll');

@@ -1351,10 +1351,11 @@ class NativeRelayRuntimeSession:
                 try:
                     frame = receive_task.result()
                 except NativePlaybackCompleted as err:
-                    if not (saw_video and saw_audio):
+                    audio_records = getattr(playback, "audio_records_received", 0)
+                    if not saw_video or (not saw_audio and audio_records):
                         raise NativeRelayRuntimeError(
-                            "Camera completed SD playback before delivering both video and audio "
-                            f"(video={saw_video}, audio={saw_audio}; {playback.transport_diagnostics})"
+                            "Camera completed SD playback before delivering usable media "
+                            f"(video={saw_video}, audio={saw_audio}, audio_records={audio_records}; {playback.transport_diagnostics})"
                         ) from err
                     finished_reason = "camera-stream-complete"
                     break

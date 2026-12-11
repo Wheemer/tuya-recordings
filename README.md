@@ -36,8 +36,13 @@ and Home Assistant Media Browser. It is off by default.
 - SD-card day and recording discovery through the Smart Life or Tuya Smart
   native playback protocol.
 - Video and audio playback through one serialized camera session.
+- H.264 and HEVC (H.265) video, with AAC, Opus, G.711, and PCM audio support.
+  Browser playback requires support for the recording's codec/profile; HEVC
+  and Opus-in-MP4 support varies by browser and operating system.
 - A custom panel with camera picker, date picker, wall-clock timeline,
   recording ranges, seeking, and fullscreen controls.
+- Pinch or Ctrl/Cmd-scroll to zoom the video, then drag to pan independently
+  of the recording timeline.
 - Person markers that appear only when an explicit camera person event falls
   inside that camera's matching SD-card recording range. The panel does not
   place markers from delayed Home Assistant receipt times.

@@ -10,12 +10,14 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.event import async_track_state_change_event
 
 from .alerts import (
+    NotificationSourceEntity,
     NOTIFICATION_STATUS_CODES,
     notification_event_code,
     notification_is_cleared,
+    notification_unique_id,
+    notification_entity_name,
     safe_unique_fragment,
     watch_camera_notification_sources,
 )
@@ -31,18 +33,21 @@ async def async_setup_entry(
     """Set up Tuya Recordings detection event entities."""
     def add_source(entity_id, camera_name, tuya_device_id):
         async_register_camera_device(hass, entry, tuya_device_id, camera_name, entity_id)
-        async_add_entities([
+        entities = [
             TuyaRecordingAlertEvent(
                 hass=hass,
                 entry=entry,
                 event_entity_id=entity_id,
                 camera_name=camera_name,
                 tuya_device_id=tuya_device_id,
+                unique_id=notification_unique_id(hass, entry, tuya_device_id, entity_id, "_camera_events"),
             )
-        ])
+        ]
+        async_add_entities(entities)
+        return entities
     watch_camera_notification_sources(hass, entry, add_source)
 
-class TuyaRecordingAlertEvent(EventEntity):
+class TuyaRecordingAlertEvent(NotificationSourceEntity, EventEntity):
     """Expose the camera's notifications as immutable Home Assistant events."""
 
     _attr_has_entity_name = False
@@ -56,12 +61,15 @@ class TuyaRecordingAlertEvent(EventEntity):
         event_entity_id: str,
         camera_name: str,
         tuya_device_id: str | None,
+        unique_id: str | None = None,
     ) -> None:
         self.hass = hass
         self.event_entity_id = event_entity_id
         self.tuya_device_id = tuya_device_id
         self._attr_name = f"{camera_name} Camera events"
-        self._attr_unique_id = f"{entry.entry_id}_{safe_unique_fragment(event_entity_id)}_camera_events"
+        self._attr_unique_id = unique_id or f"{entry.entry_id}_{safe_unique_fragment(event_entity_id)}_camera_events"
+        if unique_id is not None:
+            self._attr_name = notification_entity_name(hass, "event", unique_id, self._attr_name)
         self._attr_event_types = ["detected", "cleared"]
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{entry.entry_id}_{safe_unique_fragment(event_entity_id)}")},
@@ -79,11 +87,7 @@ class TuyaRecordingAlertEvent(EventEntity):
         }
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            async_track_state_change_event(
-                self.hass, [self.event_entity_id], self._handle_event_state_change
-            )
-        )
+        self._listen_notification_source()
 
     @callback
     def _handle_event_state_change(self, event: Event) -> None:

@@ -83,7 +83,7 @@ class NativePlaybackSessionRunner:
         with self.stream_muxer_factory(chunk_callback) as muxer:
             audit = NativePlaybackEventAudit(muxer.handle_event)
             self._start_playback(request, audit.handle_event)
-            audit.require_audio_video()
+            audit.require_audio_video(allow_completed_video_only=True)
 
     def receive_thumbnail(
         self,
