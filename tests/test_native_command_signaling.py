@@ -1357,6 +1357,27 @@ async def test_tcp_closure_reason_is_preserved_without_reconnect(mode, reason):
 
 
 @pytest.mark.asyncio
+async def test_handshake_return_cannot_resurrect_closed_tcp():
+    c = command(lambda _: None)
+
+    class ClosedAtHandshake:
+        async def async_connect(self):
+            c._on_tcp_closed(ConnectionError("peer closed after handshake"))
+
+        async def async_close(self):
+            pass
+
+    c._connection = ClosedAtHandshake()
+    try:
+        await c.start(lambda: asyncio.sleep(0), tcp=True)
+        assert c._tcp_closed and not c._tcp_ready
+        assert c._state != "tcp_signaling_ready"
+        assert c._tcp_attempts == 1
+    finally:
+        await c.async_close()
+
+
+@pytest.mark.asyncio
 async def test_apk_command_push_routing_and_tcp_sequence_wrap():
     c = command(lambda _: None)
     tcp, lan = [], []

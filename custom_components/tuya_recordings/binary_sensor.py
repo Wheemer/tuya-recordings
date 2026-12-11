@@ -14,18 +14,14 @@ from homeassistant.components.binary_sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .alerts import (
     NOTIFICATION_STATUS_CODES,
-    TUYA_HA_SIGNAL_UPDATE_ENTITY,
-    decode_notification_message,
     matching_ipc_alert_code,
     notification_is_cleared,
-    notification_metadata,
     safe_unique_fragment,
     watch_camera_notification_sources,
 )
@@ -50,7 +46,7 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up detection sensors from the official Tuya event sources."""
-    def add_source(entity_id, camera_name, tuya_device_id, tuya_manager):
+    def add_source(entity_id, camera_name, tuya_device_id):
         async_register_camera_device(hass, entry, tuya_device_id, camera_name, entity_id)
         async_add_entities(
             (
@@ -64,7 +60,6 @@ async def async_setup_entry(
                     codes=MOTION_CODES,
                     device_class=BinarySensorDeviceClass.MOTION,
                     tuya_device_id=tuya_device_id,
-                    tuya_manager=tuya_manager,
                 ),
                 TuyaRecordingAlertBinarySensor(
                     hass=hass,
@@ -76,7 +71,6 @@ async def async_setup_entry(
                     codes=PERSON_CODES,
                     device_class=BinarySensorDeviceClass.OCCUPANCY,
                     tuya_device_id=tuya_device_id,
-                    tuya_manager=tuya_manager,
                 ),
             )
         )
@@ -101,14 +95,12 @@ class TuyaRecordingAlertBinarySensor(BinarySensorEntity):
         codes: frozenset[str],
         device_class: BinarySensorDeviceClass,
         tuya_device_id: str | None,
-        tuya_manager: Any,
     ) -> None:
         self.hass = hass
         self.entry = entry
         self.event_entity_id = event_entity_id
         self.codes = codes
         self.tuya_device_id = tuya_device_id
-        self.tuya_manager = tuya_manager
         self._attr_name = f"{camera_name} {label}"
         self._attr_unique_id = (
             f"{entry.entry_id}_{safe_unique_fragment(event_entity_id)}_{key}_alert"
@@ -126,7 +118,6 @@ class TuyaRecordingAlertBinarySensor(BinarySensorEntity):
         self._last_event_at: str | None = None
         self._last_event_type: str | None = None
         self._last_event_attributes: dict[str, Any] = {}
-        self._last_notification_values: dict[str, tuple[str | bytes, int | None]] = {}
         self._reset_cancel: Callable[[], None] | None = None
         self._reset_generation = 0
 
@@ -153,14 +144,6 @@ class TuyaRecordingAlertBinarySensor(BinarySensorEntity):
                 self.hass, [self.event_entity_id], self._handle_event_state_change
             )
         )
-        if self.tuya_device_id is not None and self.tuya_manager is not None:
-            self.async_on_remove(
-                async_dispatcher_connect(
-                    self.hass,
-                    f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{self.tuya_device_id}",
-                    self._handle_tuya_device_update,
-                )
-            )
         self.async_write_ha_state()
         self.async_on_remove(self._cancel_reset)
 
@@ -179,7 +162,7 @@ class TuyaRecordingAlertBinarySensor(BinarySensorEntity):
     @callback
     def _handle_event_state_change(self, event: Event) -> None:
         new_state = event.data.get("new_state")
-        if not isinstance(new_state, State):
+        if not isinstance(new_state, State) or new_state.state in {"unknown", "unavailable"}:
             return
         code = matching_ipc_alert_code(
             new_state.state, new_state.attributes, self.codes
@@ -189,6 +172,7 @@ class TuyaRecordingAlertBinarySensor(BinarySensorEntity):
         old_state = event.data.get("old_state")
         if (
             isinstance(old_state, State)
+            and old_state.state == new_state.state
             and matching_ipc_alert_code(
                 old_state.state, old_state.attributes, self.codes
             ) == code
@@ -196,53 +180,6 @@ class TuyaRecordingAlertBinarySensor(BinarySensorEntity):
         ):
             return
         self._record_notification(code, dict(new_state.attributes))
-
-    @callback
-    def _handle_tuya_device_update(
-        self,
-        updated_status_properties: list[str] | None,
-        dp_timestamps: dict[str, int] | None,
-    ) -> None:
-        """Handle a camera notification from the official Tuya dispatcher."""
-        if (
-            not updated_status_properties
-            or self.tuya_manager is None
-            or self.tuya_device_id is None
-        ):
-            return
-        device = self.tuya_manager.device_map.get(self.tuya_device_id)
-        if device is None:
-            return
-        for status_code in NOTIFICATION_STATUS_CODES:
-            if status_code not in updated_status_properties:
-                continue
-            raw_value = device.status.get(status_code)
-            if not isinstance(raw_value, (str, bytes)) or raw_value in ("", b""):
-                continue
-            # Tuya may emit the same alert payload for distinct detections.
-            # The DP timestamp identifies a new camera notification while the
-            # payload alone protects against duplicate dispatcher callbacks.
-            timestamp = (
-                dp_timestamps.get(status_code)
-                if dp_timestamps and status_code in dp_timestamps
-                else None
-            )
-            notification_value = (raw_value, timestamp)
-            if notification_value == self._last_notification_values.get(status_code):
-                continue
-            self._last_notification_values[status_code] = notification_value
-            payload = decode_notification_message(raw_value)
-            if payload is None:
-                continue
-            code = matching_ipc_alert_code("unknown", payload, self.codes)
-            if code is None:
-                continue
-            attributes = notification_metadata(payload)
-            attributes["notification_dp"] = status_code
-            if timestamp is not None:
-                attributes["dp_timestamp"] = timestamp
-            self._record_notification(code, attributes)
-            return
 
     @callback
     def _record_notification(self, code: str, attributes: Mapping[str, Any]) -> None:

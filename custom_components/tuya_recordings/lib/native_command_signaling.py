@@ -54,6 +54,7 @@ class NativeCommandSignaling:
         self._queued: list[bytes] = []
         self._tasks: list[asyncio.Task] = []
         self._tcp_ready = False
+        self._tcp_closed = False
         self._direct_ready = False
         self._closed = False
         self._bootstrap_finished = False
@@ -115,7 +116,7 @@ class NativeCommandSignaling:
             try:
                 self._tcp_attempts += 1
                 await self._connection.async_connect()
-                if not self._closed:
+                if not self._closed and not self._tcp_closed:
                     self._tcp_ready = True
                     self._state = "tcp_signaling_ready"
                     self._channel.flush_pending()
@@ -255,6 +256,7 @@ class NativeCommandSignaling:
         self._on_signal(value)
 
     def _on_tcp_closed(self, error: Exception | None) -> None:
+        self._tcp_closed = True
         self._tcp_ready = False
         self._queued.clear()
         self._channel.discard_pending()

@@ -4,12 +4,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlparse
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from homeassistant.components.media_player import MediaClass, MediaType
 from homeassistant.components.media_source import BrowseMediaSource, MediaSource, MediaSourceItem, PlayMedia
 from homeassistant.components.media_source.error import Unresolvable
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, NAME
 
@@ -99,6 +99,7 @@ class TuyaRecordingsMediaSource(MediaSource):
                 raise Unresolvable(f"{NAME} is not configured.")
             visible_clips = await self.hass.async_add_executor_job(self._visible_clips, client, camera)
             clips = [clip for clip in visible_clips if clip.get("date") == clip_date]
+            thumbnails = await self.hass.async_add_executor_job(self._cached_thumbnails, client, dev_id, clips)
             use_12h = await self._async_use_12h_time()
             clips.sort(
                 key=lambda clip: int(clip.get("start") or 0),
@@ -117,6 +118,7 @@ class TuyaRecordingsMediaSource(MediaSource):
                         int(clip.get("end") or 0),
                         use_12h=use_12h,
                     ),
+                    thumbnail_cached=(int(clip.get("start") or 0), int(clip.get("end") or 0)) in thumbnails,
                 )
                 for clip in clips
             ]
@@ -136,10 +138,12 @@ class TuyaRecordingsMediaSource(MediaSource):
             if clip is None:
                 raise Unresolvable("Tuya recording is not cached")
             use_12h = await self._async_use_12h_time()
+            thumbnails = await self.hass.async_add_executor_job(self._cached_thumbnails, client, dev_id, [clip])
             return self._clip_node(
                 client=client, clip=clip, dev_id=dev_id, clip_date=str(clip.get("date") or ""),
                 start=start_int, end=end_int,
                 title=self._clip_title(start_int, end_int, use_12h=use_12h),
+                thumbnail_cached=(start_int, end_int) in thumbnails,
             )
 
         if query.get("empty"):
@@ -218,10 +222,7 @@ class TuyaRecordingsMediaSource(MediaSource):
         return False
 
     def _clip_title(self, start: int, end: int, *, use_12h: bool) -> str:
-        try:
-            time_zone = ZoneInfo(str(self.hass.config.time_zone))
-        except (AttributeError, ZoneInfoNotFoundError, ValueError):
-            time_zone = None
+        time_zone = dt_util.get_default_time_zone()
         start_dt = datetime.fromtimestamp(start, tz=time_zone)
         end_dt = datetime.fromtimestamp(end, tz=time_zone)
         return f"{self._format_time(start_dt, use_12h)} - {self._format_time(end_dt, use_12h)}"
@@ -299,9 +300,19 @@ class TuyaRecordingsMediaSource(MediaSource):
     def _thumbnail_url_for_clip(dev_id: str, start: int, end: int) -> str:
         return f"/api/{DOMAIN}/thumb/{quote(dev_id)}/{start}/{end}"
 
-    def _thumbnail_url(self, client: Any, clip: dict[str, Any], dev_id: str, start: int, end: int) -> str | None:
-        thumbnail_path = client.thumbnail_path(dev_id, start, end)
-        if thumbnail_path.exists() and thumbnail_path.stat().st_size > 0:
+    def _cached_thumbnails(self, client: Any, dev_id: str,
+                           clips: list[dict[str, Any]]) -> set[tuple[int, int]]:
+        """Batch filesystem checks in the browse executor job."""
+        return {
+            (start, end) for clip in clips
+            if (start := int(clip.get("start") or 0)) > 0
+            and (end := int(clip.get("end") or 0)) > start
+            and self._path_ready(client.thumbnail_path(dev_id, start, end))
+        }
+
+    def _thumbnail_url(self, client: Any, clip: dict[str, Any], dev_id: str,
+                       start: int, end: int, *, cached: bool = False) -> str | None:
+        if cached:
             path = self._thumbnail_url_for_clip(dev_id, start, end)
             account = self._account_id(client)
             return f"{path}?{urlencode({'entry_id': account})}" if account else path
@@ -352,7 +363,8 @@ class TuyaRecordingsMediaSource(MediaSource):
             return url
         return url
 
-    def _clip_node(self, client: Any, clip: dict[str, Any], dev_id: str, clip_date: str, start: int, end: int, title: str) -> BrowseMediaSource:
+    def _clip_node(self, client: Any, clip: dict[str, Any], dev_id: str, clip_date: str,
+                   start: int, end: int, title: str, *, thumbnail_cached: bool = False) -> BrowseMediaSource:
         account = self._account_id(client)
         return BrowseMediaSource(
             domain=DOMAIN,
@@ -371,7 +383,7 @@ class TuyaRecordingsMediaSource(MediaSource):
             can_play=True,
             can_expand=False,
             children=[],
-            thumbnail=self._thumbnail_url(client, clip, dev_id, start, end),
+            thumbnail=self._thumbnail_url(client, clip, dev_id, start, end, cached=thumbnail_cached),
         )
 
     def _root(self, children: list[BrowseMediaSource], index: dict[str, Any]) -> BrowseMediaSource:

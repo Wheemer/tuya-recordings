@@ -182,12 +182,12 @@ class TuyaRecordingsClient:
         self._media_cancel_event = threading.Event()
         self._thumbnail_cancel_event = threading.Event()
         self._media_sync_lock = threading.Lock()
+        self._media_camera_after: dict[str, float] = {}
         self.region = str(entry_data.get(CONF_REGION) or DEFAULT_REGION)
         self._media_storage_path_override = media_storage_path
         self.update_options(entry_data)
         self._cache_path = cache_path
         self._cache_write_lock = threading.RLock()
-        self._cache_mtime_ns: int | None = None
         self._camera_index_cache: dict[str, Any] | None = None
         self._camera_index_cache_until = datetime.min.replace(tzinfo=timezone.utc)
         self._refresh_lock = threading.Lock()
@@ -442,7 +442,7 @@ class TuyaRecordingsClient:
         }
 
     def cached_camera_index(self) -> dict[str, Any]:
-        self._load_cache_if_changed()
+        """Return the parsed in-memory index without filesystem access."""
         now = datetime.now(timezone.utc)
         if self._camera_index_cache:
             cached = dict(self._camera_index_cache)
@@ -471,7 +471,6 @@ class TuyaRecordingsClient:
         try:
             self._camera_index_cache = None
             self._camera_index_cache_until = datetime.min.replace(tzinfo=timezone.utc)
-            self._cache_mtime_ns = None
             if self._cache_path is not None:
                 try:
                     self._cache_path.unlink(missing_ok=True)
@@ -1533,9 +1532,57 @@ class TuyaRecordingsClient:
         with self._lifecycle_lock:
             return Cancellation(self._cloud_pause_event, self._background_pause_event, self._media_cancel_event)
 
-    def sync_recordings(self, cancellation: Cancellation | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _catalog_retry_delay(camera: dict[str, Any]) -> float:
+        retry = camera.get("catalogRetryAfter") or camera.get("bridgeStatus", {}).get("retryAfter")
+        try:
+            return max(0.0, datetime.fromisoformat(retry).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    def initial_catalog_retry_delay(self) -> float | None:
+        """Finish first-day discovery without repeatedly scanning cached days."""
+        today = dt_util.now().date().isoformat()
+        delays = [
+            max(30.0, self._catalog_retry_delay(camera),
+                CAMERA_COMMANDS.wake_delay(str(camera["devId"])))
+            for camera in (self._camera_index_cache or {}).get("cameras", [])
+            if camera.get("devId") and camera.get("online") is not False
+            and not (camera.get("catalogDays") or {}).get(today)
+        ]
+        return min(delays) if delays else None
+
+    def _media_retry_plan(self, index: dict, completed: set[tuple[str, int, int]]) -> dict:
+        """Plan from local state only; never shorten a camera/clip cooldown."""
+        now = time.time()
+        windows = [value for value in (self.media_sync_hours, self.media_retention_hours) if value > 0]
+        cutoff = now - min(windows) * 3600 if windows else None
+        delays = []
+        for camera in index.get("cameras", []):
+            dev = str(camera.get("devId") or "")
+            if not dev or camera.get("online") is False:
+                continue
+            camera_delay = max(self._catalog_retry_delay(camera),
+                               self._media_camera_after.get(dev, 0) - now,
+                               CAMERA_COMMANDS.wake_delay(dev)
+                               if CAMERA_COMMANDS.wake_report_on_cooldown(dev) else 0)
+            for clip in camera.get("clips", []):
+                start, end = int(clip.get("start") or 0), int(clip.get("end") or 0)
+                key = (dev, start, end)
+                if (start <= 0 or end <= start or key in completed
+                        or (cutoff is not None and end < cutoff)
+                        or self._local_policy().is_deleted(local_clip_key(dev, start, end))
+                        or _mp4_ready(self.clip_path(dev, start, end))):
+                    continue
+                failed_at = self._media_failures.get(key)
+                delays.append(max(30.0, camera_delay, end + MEDIA_SYNC_MIN_CLIP_AGE - now,
+                                  failed_at + MEDIA_FAILURE_COOLDOWN - now if failed_at is not None else 0))
+        return {"pending": len(delays), "retry_after": min(delays) if delays else None}
+
+    def sync_recordings(self, cancellation: Cancellation | None = None,
+                        refresh_catalog: bool = True) -> dict[str, Any]:
         if not self._media_sync_lock.acquire(blocking=False):
-            return {"enabled": self.media_sync_enabled, "running": True}
+            return {"enabled": self.media_sync_enabled, "running": True, "retry_after": 30.0}
         deadline = Deadline(MEDIA_SYNC_CAMERA_PASS_TIMEOUT)
         try:
             maintenance = self._maintain_local_media_locked()
@@ -1544,7 +1591,7 @@ class TuyaRecordingsClient:
                 self._set_media_sync_status("storage_unavailable", current=None, last_result=result)
                 return result
             with camera_work_scope(Cancellation(cancellation, self.media_work_cancellation())) as cancellation:
-                result = self._sync_recordings(cancellation, deadline)
+                result = self._sync_recordings(cancellation, deadline, refresh_catalog=refresh_catalog)
                 result.update(maintenance)
                 self._media_sync_status.update(self._media_sync_status.state, last_result=result,
                     deleted_videos=result.get("deleted_videos", 0), deleted_thumbnails=result.get("deleted_thumbnails", 0))
@@ -1552,7 +1599,8 @@ class TuyaRecordingsClient:
         finally:
             self._media_sync_lock.release()
 
-    def _sync_recordings(self, cancellation: Cancellation, deadline: Deadline) -> dict[str, Any]:
+    def _sync_recordings(self, cancellation: Cancellation, deadline: Deadline,
+                         *, refresh_catalog: bool = True) -> dict[str, Any]:
         result = {"enabled": self.media_sync_enabled, "downloaded": 0, "skipped": 0, "failed": 0, "deferred": 0,
                   "deleted_videos": 0, "deleted_thumbnails": 0, "recovered_partials": 0, "stalled_cameras": [],
                   "unavailable_cameras": [], "failed_cameras": []}
@@ -1572,15 +1620,18 @@ class TuyaRecordingsClient:
         failures_changed = False
         state = "idle"
         operation_deadline = deadline
+        completed: set[tuple[str, int, int]] = set()
+        index: dict[str, Any] = {}
         try:
             check_cancelled()
             result["recovered_partials"] = self._recover_interrupted_media_sync()
             with camera_work_scope(deadline):
-                index = self.refresh_recent_recordings()
+                index = self.refresh_recent_recordings() if refresh_catalog else self.cached_camera_index()
             unavailable_cameras = {
                 str(camera["devId"]) for camera in index.get("cameras", [])
                 if camera.get("devId") and (
-                    camera.get("bridgeStatus", {}).get("status") in {"offline", "not_responding"}
+                    camera.get("bridgeStatus", {}).get("status") == "offline"
+                    or self._catalog_retry_delay(camera) > 0
                     or (camera.get("online") is False and camera.get("bridgeStatus", {}).get("status") != "ready")
                 )
             }
@@ -1653,6 +1704,9 @@ class TuyaRecordingsClient:
                 if dev_id in busy_cameras:
                     result["deferred"] += 1
                     continue
+                if not refresh_catalog and time.time() < self._media_camera_after.get(dev_id, 0):
+                    result["deferred"] += 1
+                    continue
                 if dev_id in unavailable_cameras or CAMERA_COMMANDS.wake_report_on_cooldown(dev_id):
                     result["deferred"] += 1
                     if dev_id not in unavailable_cameras:
@@ -1694,6 +1748,7 @@ class TuyaRecordingsClient:
                     failures_changed = True
                     result["failed"] += 1
                     failed_cameras.add(dev_id)
+                    self._media_camera_after[dev_id] = time.time() + MEDIA_FAILURE_COOLDOWN
                     result["failed_cameras"] = sorted(failed_cameras)
                     self._set_media_sync_status("running", last_error="Recording download timed out")
                     LOGGER.warning("Media Sync download deadline expired for %s %s-%s; deferring this camera and continuing other cameras", dev_id, start, end)
@@ -1722,6 +1777,7 @@ class TuyaRecordingsClient:
                         continue
                     attempts[dev_id] = attempts.get(dev_id, 0) + 1
                     failed_cameras.add(dev_id)
+                    self._media_camera_after[dev_id] = time.time() + MEDIA_FAILURE_COOLDOWN
                     result["failed_cameras"] = sorted(failed_cameras)
                     self._set_media_sync_status("running", last_error=str(exc), failed_cameras=result["failed_cameras"])
                     LOGGER.warning(
@@ -1733,6 +1789,7 @@ class TuyaRecordingsClient:
                 self._media_failures.pop(key, None)
                 failures_changed = True
                 result["downloaded"] += 1
+                completed.add(key)
                 self._local_policy().remember(local_clip_key(dev_id, start, end))
             check_cancelled()
         except CameraWorkCancelled:
@@ -1750,7 +1807,9 @@ class TuyaRecordingsClient:
             if failures_changed:
                 self._store_media_failures()
 
-        if (result["deferred"] or result["unavailable_cameras"]) and not result["failed"] and state == "idle":
+        if not result.get("cancelled") and state == "idle":
+            result.update(self._media_retry_plan(index, completed))
+        if (result["deferred"] or result["unavailable_cameras"] or result.get("pending")) and not result["failed"] and state == "idle":
             state = "deferred"
         self._set_media_sync_status(state, downloaded=result["downloaded"], skipped=result["skipped"], deferred=result["deferred"],
                                     failed=result["failed"], current=None,
@@ -1974,10 +2033,10 @@ class TuyaRecordingsClient:
         }
 
     def load_cache(self) -> None:
+        """Load persisted state from an executor before entities are added."""
         if self._cache_path is None or not self._cache_path.exists():
             return
         try:
-            stat = self._cache_path.stat()
             payload = json.loads(self._cache_path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
                 return
@@ -1990,7 +2049,6 @@ class TuyaRecordingsClient:
             return
         self._camera_index_cache = index
         self._camera_index_cache_until = expires_at or datetime.now(timezone.utc)
-        self._cache_mtime_ns = stat.st_mtime_ns
         if isinstance(media_failures, dict):
             self._media_failures = _parse_media_failures(media_failures)
 
@@ -2019,7 +2077,6 @@ class TuyaRecordingsClient:
         try:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             write_catalog(self._cache_path, payload)
-            self._cache_mtime_ns = self._cache_path.stat().st_mtime_ns
         except OSError:
             pass
 
@@ -2028,16 +2085,6 @@ class TuyaRecordingsClient:
             if self._camera_index_cache is not None:
                 self._store_cache_locked(self._camera_index_cache,
                     self._camera_index_cache_until - datetime.now(timezone.utc))
-
-    def _load_cache_if_changed(self) -> None:
-        if self._cache_path is None or not self._cache_path.exists():
-            return
-        try:
-            mtime_ns = self._cache_path.stat().st_mtime_ns
-        except OSError:
-            return
-        if self._cache_mtime_ns != mtime_ns:
-            self.load_cache()
 
     def _stale_cache(self, now: datetime, reason: str) -> dict[str, Any]:
         with self._cache_write_lock:

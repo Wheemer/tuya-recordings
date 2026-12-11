@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.core import State
 
 from custom_components.tuya_recordings.binary_sensor import (
     MOTION_CODES,
@@ -29,10 +30,19 @@ def _sensor(
         codes=codes,
         device_class=BinarySensorDeviceClass.MOTION,
         tuya_device_id="camera-id",
-        tuya_manager=SimpleNamespace(device_map={"camera-id": device}),
     )
     sensor.async_write_ha_state = Mock()
     return sensor, device
+
+
+def _notify(sensor, device, timestamp=None):
+    attributes = json.loads(base64.b64decode(device.status["initiative_message"]))
+    attributes["event_type"] = attributes["cmd"]
+    state = State(sensor.event_entity_id, str(timestamp or attributes.get("time", 0)), attributes)
+    sensor._handle_event_state_change(SimpleNamespace(data={
+        "old_state": getattr(sensor, "_test_previous_source_state", None), "new_state": state,
+    }))
+    sensor._test_previous_source_state = state
 
 
 def test_worker_notification_is_rescheduled_on_the_ha_event_loop(monkeypatch):
@@ -57,7 +67,7 @@ def test_worker_notification_is_rescheduled_on_the_ha_event_loop(monkeypatch):
     sensor.async_write_ha_state.assert_not_called()
 
 
-def test_notification_dispatcher_marks_motion_and_person_detected(monkeypatch):
+def test_public_notification_marks_motion_and_person_detected(monkeypatch):
     monkeypatch.setattr(
         "custom_components.tuya_recordings.binary_sensor.async_call_later",
         Mock(return_value=Mock()),
@@ -65,20 +75,16 @@ def test_notification_dispatcher_marks_motion_and_person_detected(monkeypatch):
     raw_value = base64.b64encode(
         json.dumps({"cmd": "ipc_human", "alarm": True, "time": 12345}).encode()
     ).decode()
-    motion, _ = _sensor(key="motion", codes=MOTION_CODES, raw_value=raw_value)
+    motion, device = _sensor(key="motion", codes=MOTION_CODES, raw_value=raw_value)
     person, _ = _sensor(key="person", codes=PERSON_CODES, raw_value=raw_value)
 
-    motion._handle_tuya_device_update(
-        ["initiative_message"], {"initiative_message": 456}
-    )
-    person._handle_tuya_device_update(
-        ["initiative_message"], {"initiative_message": 456}
-    )
+    _notify(motion, device, 456)
+    _notify(person, device, 456)
 
     assert motion.is_on is True
     assert person.is_on is True
     assert motion.extra_state_attributes["last_event_type"] == "ipc_human"
-    assert person.extra_state_attributes["last_event_attributes"]["dp_timestamp"] == 456
+    assert person.extra_state_attributes["last_event_attributes"]["time"] == 12345
 
 
 def test_non_person_motion_notification_does_not_set_person_sensor(monkeypatch):
@@ -87,17 +93,17 @@ def test_non_person_motion_notification_does_not_set_person_sensor(monkeypatch):
         Mock(return_value=Mock()),
     )
     raw_value = base64.b64encode(json.dumps({"cmd": "ipc_car"}).encode()).decode()
-    motion, _ = _sensor(key="motion", codes=MOTION_CODES, raw_value=raw_value)
+    motion, device = _sensor(key="motion", codes=MOTION_CODES, raw_value=raw_value)
     person, _ = _sensor(key="person", codes=PERSON_CODES, raw_value=raw_value)
 
-    motion._handle_tuya_device_update(["initiative_message"], None)
-    person._handle_tuya_device_update(["initiative_message"], None)
+    _notify(motion, device)
+    _notify(person, device)
 
     assert motion.is_on is True
     assert person.is_on is False
 
 
-def test_newer_dp_timestamp_refreshes_an_identical_notification(monkeypatch):
+def test_newer_public_event_timestamp_refreshes_an_identical_notification(monkeypatch):
     scheduled: list[tuple[timedelta, object, Mock]] = []
 
     def schedule(_hass, delay, action):
@@ -109,16 +115,16 @@ def test_newer_dp_timestamp_refreshes_an_identical_notification(monkeypatch):
         "custom_components.tuya_recordings.binary_sensor.async_call_later", schedule
     )
     raw_value = base64.b64encode(json.dumps({"cmd": "ipc_human"}).encode()).decode()
-    sensor, _ = _sensor(key="person", codes=PERSON_CODES, raw_value=raw_value)
+    sensor, device = _sensor(key="person", codes=PERSON_CODES, raw_value=raw_value)
 
-    sensor._handle_tuya_device_update(["initiative_message"], {"initiative_message": 100})
-    sensor._handle_tuya_device_update(["initiative_message"], {"initiative_message": 101})
-    sensor._handle_tuya_device_update(["initiative_message"], {"initiative_message": 101})
+    _notify(sensor, device, 100)
+    _notify(sensor, device, 101)
+    _notify(sensor, device, 101)
 
     assert len(scheduled) == 2
     scheduled[0][2].assert_called_once_with()
     assert sensor.is_on is True
-    assert sensor.extra_state_attributes["last_event_attributes"]["dp_timestamp"] == 101
+    assert sensor.extra_state_attributes["last_event_attributes"]["event_type"] == "ipc_human"
 
 
 def test_explicit_camera_clear_turns_off_the_matching_sensor(monkeypatch):
@@ -134,9 +140,9 @@ def test_explicit_camera_clear_turns_off_the_matching_sensor(monkeypatch):
     ).decode()
     sensor, device = _sensor(key="person", codes=PERSON_CODES, raw_value=detected)
 
-    sensor._handle_tuya_device_update(["initiative_message"], None)
+    _notify(sensor, device)
     device.status["initiative_message"] = cleared
-    sensor._handle_tuya_device_update(["initiative_message"], None)
+    _notify(sensor, device)
 
     assert sensor.is_on is False
 
@@ -162,9 +168,9 @@ def test_newer_detection_keeps_sensor_on_when_the_older_reset_fires(monkeypatch)
         key="person", codes=PERSON_CODES, raw_value=first, reset_seconds=90
     )
 
-    sensor._handle_tuya_device_update(["initiative_message"], None)
+    _notify(sensor, device)
     device.status["initiative_message"] = second
-    sensor._handle_tuya_device_update(["initiative_message"], None)
+    _notify(sensor, device)
 
     assert len(scheduled) == 2
     assert scheduled[0][0] == timedelta(seconds=90)
@@ -186,14 +192,14 @@ def test_notification_without_alarm_field_resets_after_configured_interval(monke
     monkeypatch.setattr(
         "custom_components.tuya_recordings.binary_sensor.async_call_later", schedule
     )
-    sensor, _ = _sensor(
+    sensor, device = _sensor(
         key="person",
         codes=PERSON_CODES,
         raw_value=raw_value,
         reset_seconds=90,
     )
 
-    sensor._handle_tuya_device_update(["initiative_message"], None)
+    _notify(sensor, device)
 
     assert sensor.is_on is True
     assert scheduled[0][0] == timedelta(seconds=90)

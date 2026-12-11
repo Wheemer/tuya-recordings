@@ -76,6 +76,9 @@ DATA_MANUAL_REFRESH_LOCK = "manual_refresh_lock"
 DATA_MEDIA_SYNC_RUNNING = "media_sync_running"
 DATA_MEDIA_SYNC_PENDING = "media_sync_pending"
 DATA_MEDIA_SYNC_SCHEDULE = "media_sync_schedule"
+DATA_MEDIA_SYNC_REFRESH_CATALOG = "media_sync_refresh_catalog"
+DATA_MEDIA_SYNC_FOLLOWUP = "media_sync_followup"
+DATA_CATALOG_SYNC_FOLLOWUP = "catalog_sync_followup"
 DATA_LOCAL_RETENTION_SCHEDULE = "local_retention_schedule"
 DATA_THUMBNAIL_SYNC_RUNNING = "thumbnail_sync_running"
 DATA_THUMBNAIL_SYNC_PENDING = "thumbnail_sync_pending"
@@ -332,6 +335,8 @@ async def async_pause_camera_work(hass: HomeAssistant, entry_id: str) -> None:
     if not isinstance(entry_data, dict):
         return
     entry_data[DATA_MEDIA_SYNC_PENDING] = False
+    _async_cancel_sync_followups(entry_data)
+    entry_data.pop(DATA_MEDIA_SYNC_REFRESH_CATALOG, None)
     entry_data[DATA_THUMBNAIL_SYNC_PENDING] = False
     entry_data.pop(DATA_THUMBNAIL_SYNC_LIMIT, None)
     entry_data.pop(DATA_THUMBNAIL_SYNC_REQUIRE_MEDIA, None)
@@ -663,6 +668,71 @@ def _async_cancel_media_sync_schedule(entry_data: dict) -> None:
         cancel()
     for cancel in entry_data.pop(DATA_LOCAL_RETENTION_SCHEDULE, []):
         cancel()
+    _async_cancel_sync_followups(entry_data)
+
+
+def _async_cancel_sync_followups(entry_data: dict) -> None:
+    for key in (DATA_MEDIA_SYNC_FOLLOWUP, DATA_CATALOG_SYNC_FOLLOWUP):
+        if state := entry_data.pop(key, None):
+            state[0]()
+
+
+def _async_schedule_sync_followup(hass: HomeAssistant, entry_id: str,
+                                  delay: float | None, *, catalog: bool = False) -> None:
+    """Continue bounded work without resetting its camera safety clocks."""
+    entry_data = _entry_data(hass, entry_id)
+    if not isinstance(entry_data, dict):
+        return
+    client = entry_data.get("client")
+    if (not isinstance(client, TuyaRecordingsClient) or client._closed
+            or client.cloud_activity_paused or not client.media_sync_enabled):
+        return
+    key = DATA_CATALOG_SYNC_FOLLOWUP if catalog else DATA_MEDIA_SYNC_FOLLOWUP
+    previous = entry_data.get(key)
+    if delay is None:
+        if previous:
+            entry_data.pop(key)[0]()
+        return
+    delay = max(30.0, float(delay))
+    due = _monotonic(hass) + delay
+    if previous and previous[1] <= due:
+        return
+    if previous:
+        previous[0]()
+
+    async def resume_work():
+        if _entry_data(hass, entry_id) is not entry_data or entry_data.get(key) is not state:
+            return
+        entry_data.pop(key, None)
+        if client._closed or client.cloud_activity_paused or not client.media_sync_enabled:
+            return
+        if entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE) or client.background_work_paused:
+            _async_schedule_sync_followup(hass, entry_id, 30, catalog=catalog)
+            return
+        if catalog:
+            await _async_request_catalog_refresh(hass, entry_id, "initial_catalog_continuation", wait=True)
+            _async_schedule_sync_followup(
+                hass, entry_id, client.initial_catalog_retry_delay(), catalog=True,
+            )
+        await _async_request_camera_work(
+            hass, entry_id, "sync_continuation", media=True, refresh_catalog=False,
+        )
+
+    async def resume(_now):
+        tokens = [(variable, variable.set(value)) for variable, value in (
+            (MANUAL_REFRESH_ID, "-"), (ON_DEMAND_DAY_CATALOG, False),
+            (ON_DEMAND_OFFER_RETRIES, False),
+        )]
+        try:
+            await resume_work()
+        finally:
+            for variable, token in reversed(tokens):
+                variable.reset(token)
+
+    state = (async_call_later(hass, delay, resume), due)
+    entry_data[key] = state
+    _LOGGER.debug("Tuya Recordings queued %s continuation entry=%s delay_seconds=%.1f",
+                  "initial catalog" if catalog else "Media Sync", entry_id, delay)
 
 
 async def _async_run_sync_cycle(hass: HomeAssistant, entry_id: str, reason: str) -> None:
@@ -688,6 +758,7 @@ async def _async_request_catalog_refresh(
     client: TuyaRecordingsClient = entry_data["client"]
     if entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE):
         _LOGGER.debug("Skipping Tuya Recordings catalog refresh during interactive playback")
+        _async_schedule_sync_followup(hass, entry_id, 30, catalog=True)
         return
     if client.cloud_activity_paused or not _client_recording_backend_available(client):
         return
@@ -739,6 +810,9 @@ async def _async_run_catalog_refresh(hass: HomeAssistant, entry_id: str, reason:
         )
         if not client.cloud_activity_paused:
             async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry_id)
+            _async_schedule_sync_followup(
+                hass, entry_id, client.initial_catalog_retry_delay(), catalog=True,
+            )
     except (CameraWorkBusy, CameraWorkCancelled):
         _LOGGER.debug("Tuya Recordings catalog refresh deferred for %s", entry_id)
     except TuyaRecordingsAuthError as exc:
@@ -770,6 +844,8 @@ async def _async_request_camera_work(
     client: TuyaRecordingsClient = entry_data["client"]
     if entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE):
         _LOGGER.debug("Skipping Tuya Recordings %s work during interactive playback", reason)
+        if media:
+            _async_schedule_sync_followup(hass, entry_id, 30)
         return
     if client.cloud_activity_paused:
         entry_data[DATA_MEDIA_SYNC_PENDING] = False
@@ -785,8 +861,10 @@ async def _async_request_camera_work(
         return
     queued = False
     if media and client.media_sync_enabled:
-        if not entry_data.get(DATA_MEDIA_SYNC_RUNNING):
-            entry_data[DATA_MEDIA_SYNC_PENDING] = True
+        entry_data[DATA_MEDIA_SYNC_PENDING] = True
+        entry_data[DATA_MEDIA_SYNC_REFRESH_CATALOG] = bool(
+            entry_data.get(DATA_MEDIA_SYNC_REFRESH_CATALOG, False) or refresh_catalog
+        )
         queued = True
     if thumbnails and client.media_sync_enabled:
         retry_after = float(entry_data.get(DATA_THUMBNAIL_SYNC_RETRY_AFTER) or 0)
@@ -837,7 +915,9 @@ async def _async_run_camera_work(hass: HomeAssistant, entry_id: str, reason: str
     while True:
         if entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE):
             entry_data[DATA_MEDIA_SYNC_PENDING] = False
+            entry_data.pop(DATA_MEDIA_SYNC_REFRESH_CATALOG, None)
             entry_data[DATA_THUMBNAIL_SYNC_PENDING] = False
+            _async_schedule_sync_followup(hass, entry_id, 30)
             return
         if client.cloud_activity_paused:
             await async_pause_camera_work(hass, entry_id)
@@ -848,10 +928,15 @@ async def _async_run_camera_work(hass: HomeAssistant, entry_id: str, reason: str
                 entry_data[DATA_MEDIA_SYNC_RUNNING] = True
                 try:
                     cancellation = client.media_work_cancellation()
-                    result = await hass.async_add_executor_job(client.sync_recordings, cancellation)
+                    refresh_catalog = bool(entry_data.pop(DATA_MEDIA_SYNC_REFRESH_CATALOG, True))
+                    result = await hass.async_add_executor_job(client.sync_recordings, cancellation, refresh_catalog)
                     _LOGGER.info("Tuya Recordings media sync result for %s via %s: %s", entry_id, reason, result)
+                    _async_schedule_sync_followup(
+                        hass, entry_id, 30 if result.get("cancelled") else result.get("retry_after"),
+                    )
                 except (CameraWorkBusy, CameraWorkCancelled):
                     _LOGGER.debug("Tuya Recordings media work stopped for %s", entry_id)
+                    _async_schedule_sync_followup(hass, entry_id, 30)
                     return
                 except TuyaRecordingsAuthError as exc:
                     entry_data["entry"].async_start_reauth(hass)

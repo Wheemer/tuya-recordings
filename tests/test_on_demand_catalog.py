@@ -33,6 +33,7 @@ def client_for_day(tmp_path, backend):
         recordings_backend=backend,
     )
     client.set_camera_inventory({"camera": "Front"})
+    client.load_cache()
     return client
 
 
