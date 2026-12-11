@@ -1,0 +1,86 @@
+name: Sign release archive
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release to sign and verify without uploading anything
+        required: true
+        type: string
+      publish_signature:
+        description: Attach signature files to this existing release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-signing-${{ github.event.release.tag_name || inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch signer on protected main
+    if: github.event_name == 'release' && github.repository == 'Wheemer/tuya-recordings'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Start trusted signing workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh workflow run sign-release.yml --repo "$GITHUB_REPOSITORY" --ref main --field release_tag="$RELEASE_TAG" --field publish_signature=true
+
+  sign:
+    name: Sign and verify HACS archive
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Wheemer/tuya-recordings'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Minisign
+        run: |
+          sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install --yes --no-install-recommends minisign
+
+      - name: Validate published archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          python3 tools/sign_release.py prepare --tag "$RELEASE_TAG" --directory "$RUNNER_TEMP/release-signing"
+
+      - name: Sign and verify
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          python3 tools/sign_release.py sign --context "$RUNNER_TEMP/release-signing/signing-context.json" --public-key release-signing/tuya-recordings.minisign.pub
+
+      - name: Attach signature and public key
+        if: inputs.publish_signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/sign_release.py publish --context "$RUNNER_TEMP/release-signing/signing-context.json" --public-key release-signing/tuya-recordings.minisign.pub
+
+      - name: Summarize signing
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          printf 'Verified Minisign signature for %s. Trigger: %s.\n' "$RELEASE_TAG" "$EVENT_NAME" >> "$GITHUB_STEP_SUMMARY"

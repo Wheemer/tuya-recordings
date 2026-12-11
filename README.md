@@ -314,6 +314,22 @@ on while a camera is recovering or whenever Tuya Recordings should be quiet.
   sufficient free space.
 - Use `tuya_recordings.sync_media` to request a cache pass.
 
+## Release Signatures
+
+Releases published after Minisign signing is enabled include a
+`tuya_recordings.zip.minisig` signature and a public key. Keep a trusted copy of
+[the repository's public key](release-signing/tuya-recordings.minisign.pub).
+Verify the downloaded ZIP with:
+
+```sh
+minisign -V -H -m tuya_recordings.zip -x tuya_recordings.zip.minisig -p tuya-recordings.minisign.pub
+```
+
+Signatures authenticate the archive bytes; they are not GitHub workflow
+provenance attestations. Signing runs on GitHub without contacting Sigstore or
+the development server. Manual workflow tests verify an existing release but
+do not attach files or otherwise change it.
+
 ## Changelog
 
 Release history is maintained in [CHANGELOG.md](CHANGELOG.md).

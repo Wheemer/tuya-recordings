@@ -30,11 +30,11 @@ jobs:
         # Python patch releases do not always have a matching container tag.
         # Do not use --with-deps: the pinned image already has system libraries.
         run: python -m playwright install chromium
-      - name: Install system FFmpeg
+      - name: Install media and signing test tools
         timeout-minutes: 6
         run: |
           apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
-          apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install --yes --no-install-recommends ffmpeg
+          apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install --yes --no-install-recommends ffmpeg minisign
       - name: Validate pinned frontend bundles
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
