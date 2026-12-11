@@ -3,7 +3,7 @@
   "private": true,
   "description": "Development-only tracking for the bundled frontend libraries",
   "devDependencies": {
-    "plyr": "3.8.4",
-    "vis-timeline": "8.5.4"
+    "plyr": "3.8.5",
+    "vis-timeline": "8.6.0"
   }
 }
