@@ -256,7 +256,7 @@ async def test_frontend_reload_registers_only_new_revision_aliases(monkeypatch):
     revision[0] = 'second'
     await frontend.async_register_frontend(hass)
     assert register.await_count == 2
-    assert len(register.await_args.args[0]) == 2
+    assert len(register.await_args.args[0]) == 3
     assert all('second' in path.url_path for path in register.await_args.args[0])
     assert panel.await_args.kwargs['module_url'].endswith('/panel-second.js')
     hass.data[frontend.DOMAIN].pop('_panel_registered')

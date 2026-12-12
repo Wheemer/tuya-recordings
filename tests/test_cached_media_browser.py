@@ -151,7 +151,7 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
         from custom_components.tuya_recordings.frontend import _asset_revision
 
         revision = _asset_revision(FRONTEND)
-        for asset in ("panel", "camera-player"):
+        for asset in ("panel", "camera-player", "player-controls"):
             async def module_response(_request, filename=asset):
                 return web.FileResponse(FRONTEND / f"{filename}.js")
             app.router.add_get(f"/tuya_recordings_static/{asset}-{revision}.js", module_response)
@@ -315,11 +315,11 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                           builds:[...new Set(cachedEvents.flatMap(event =>
                             [event.detail?.panel_build, event.detail?.player_build]).filter(Boolean))],
                           safeDebug:!JSON.stringify(cachedEvents).includes('authSig='),
-                          plyr:Boolean(root.querySelector('.plyr__controls'))};
+                          videojs:Boolean(root.querySelector('.videojs-controls'))};
                       } finally { await context.close(); }
                     }""")
                     assert result["width"] == 160 and result["frames"] > 0, result
-                    assert result["peak"] > 0.02 and result["playing"] and result["plyr"], result
+                    assert result["peak"] > 0.02 and result["playing"] and result["videojs"], result
                     assert {"initialize", "controls-create", "controls-ready", "cached-play-request",
                             "playing", "progress", "player-ready"}.issubset(result["stages"]), result
                     assert result["safeDebug"], result
@@ -352,7 +352,7 @@ def test_signed_cache_thumbnails_video_audio_and_range_requests(tmp_path, codec,
                     }""")
                     assert ordering == {"sameVideo": True, "sameSource": True, "revision": True,
                                         "selected": True, "progressed": True, "paused": False}, ordering
-                    assert {"20261202-wide-timeline", "20261202-seek-reconciliation"}.issubset(
+                    assert {"20261202-wide-timeline", "20261212-videojs"}.issubset(
                         result["builds"]), result
                     if directory := os.environ.get("TUYA_TEST_ARTIFACT_DIR"):
                         artifacts = Path(directory)
