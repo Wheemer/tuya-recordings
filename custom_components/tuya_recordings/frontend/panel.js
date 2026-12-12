@@ -367,23 +367,9 @@ class TuyaRecordingsPanel extends HTMLElement {
     const clips = this.clips;
     const clipCount = this.timelineMode ? this.recordingRanges.length : clips.length;
     const markup = `
-      <link rel="stylesheet" href="/tuya_recordings_static/vendor/plyr/plyr.css">
       <style>
-        .camera-player { position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #000; contain: layout paint; --plyr-color-main: #e85b24; --plyr-control-icon-size: 20px; --plyr-control-spacing: 8px; --plyr-control-radius: 4px; --plyr-video-control-background-hover: #c54816; }
-        .camera-player .plyr { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; min-height: 0; border-radius: 0; }
-        .camera-player .plyr__video-wrapper { width: 100%; height: 100%; min-height: 0; background: #000; }
-        .camera-player .plyr__control--overlaid { display: none !important; }
-        .camera-player .plyr button { min-height: 44px; min-width: 44px; margin: 0; }
-        .camera-player .plyr .plyr__control {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          padding: 8px;
-        }
-        .camera-player .plyr .plyr__control svg {
-          margin: 0;
-        }
-        .camera-player .plyr video { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+        .camera-player { position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; background: #000; contain: layout paint; }
+        .camera-player .videojs-player { position: absolute; inset: 0; width: 100%; height: 100%; min-width: 0; min-height: 0; }
         .camera-player--switching video { visibility: hidden; }
         .camera-player .player-status { position: absolute; z-index: 4; top: 10px; left: 50%; translate: -50% 0; max-width: calc(100% - 24px); border-radius: 4px; background: #101010d9; color: #eee; font-size: 12px; line-height: 1.25; text-align: center; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .camera-player .player-status:not(:empty) { padding: 6px 9px; }
@@ -393,7 +379,7 @@ class TuyaRecordingsPanel extends HTMLElement {
         .timeline-player > * { position: absolute; inset: 0; }
         .timeline-player .camera-player, .timeline-player .timeline-poster { width: 100%; height: 100%; min-height: 0; }
         .timeline-player .camera-player { display: flex; flex-direction: column; }
-        .timeline-player .camera-player .plyr { flex: 1 1 auto; min-height: 0; }
+        .timeline-player .camera-player .videojs-player { flex: 1 1 auto; min-height: 0; }
         .timeline-poster { position: relative; width: 100%; border: 0; padding: 0; display: grid; place-items: center; overflow: hidden; background: #161616; color: #fff; cursor: pointer; }
         .timeline-poster img { width: 100%; height: 100%; object-fit: contain; }
         .timeline-poster > ha-icon { --mdc-icon-size: 58px; color: #777; }
@@ -1371,11 +1357,14 @@ class TuyaRecordingsPanel extends HTMLElement {
     if (this.playerVideo === video && this.disposePlayer) return;
     const revision = this.playbackRevision;
     try {
+
       this.debugPlayback("player-import", this.selectedClip);
       const playerModule = ASSET_REVISION
         ? `/tuya_recordings_static/camera-player-${ASSET_REVISION}.js`
-        : '/tuya_recordings_static/camera-player.js?v=20261202-seek-reconciliation';
+        : '/tuya_recordings_static/camera-player.js?v=20261212-videojs';
       const { attachCameraPlayer, CAMERA_PLAYER_BUILD } = await import(playerModule);
+      if (revision !== this.playbackRevision || !video.isConnected) return;
+      this.disposePlayer?.();
       if (revision !== this.playbackRevision || !video.isConnected) return;
       this.disposePlayer?.();
       this.disposePlayer = null;

@@ -3,7 +3,8 @@
   "private": true,
   "description": "Development-only tracking for the bundled frontend libraries",
   "devDependencies": {
-    "plyr": "3.8.5",
+    "@videojs/html": "10.9.0",
+    "esbuild": "0.28.2",
     "vis-timeline": "8.6.0"
   }
 }

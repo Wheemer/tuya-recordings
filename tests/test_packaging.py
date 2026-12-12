@@ -47,7 +47,7 @@ def test_native_transport_is_vendored_and_not_downloaded_from_pypi():
     assert "tuya" in manifest["after_dependencies"]
     assert "ffmpeg" in dependencies
     assert "localtuya" not in dependencies
-    assert "tinytuya==1.20.0" in requirements
+    assert "tinytuya==1.21.2" in requirements
 
 
 def test_manifest_order_and_config_entry_only_schema():
@@ -141,10 +141,10 @@ def test_panel_uses_inline_native_player_and_always_renders_pause_control():
     assert "await this.loadData();" in panel
     assert 'class="clip-player"' in panel
     assert "attachCameraPlayer(video, this.selectedClip" in panel
-    assert "camera-player.js?v=20261202-seek-reconciliation" in panel
+    assert "camera-player.js?v=20261212-videojs" in panel
     assert "stream_transport === \"native\"" in panel
-    assert "new window.Plyr(video" in player
-    assert "'mute', 'volume', 'fullscreen'" in player
+    assert "createPlayerControls(video" in player
+    assert "toggle: toggleRemotePlayback, seek: time => resume(time)" in player
     assert "new MediaSourceType()" in player
     assert "audioSampleRate = format.getUint32(0)" in player
     assert "audioChannels = format.getUint8(4)" in player

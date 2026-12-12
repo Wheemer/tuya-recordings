@@ -165,17 +165,18 @@ def main() -> None:
                           const clip = root.querySelector('.clip[playing]');
                           const thumb = clip.querySelector('.thumb').getBoundingClientRect();
                           const meta = clip.querySelector('.meta').getBoundingClientRect();
-                          const controls = root.querySelector('.plyr__controls').getBoundingClientRect();
+                          const controls = root.querySelector('.videojs-controls').getBoundingClientRect();
                           const status = root.querySelector('.player-status');
                           const beforeStatus = thumb.height;
                           status.textContent = 'Waiting for video';
                           const afterStatus = clip.querySelector('.thumb').getBoundingClientRect().height;
+                          status.textContent = '';
                           return {
                             controlsRight: controls.right, metaTop: meta.top,
                             thumbBottom: thumb.bottom,
-                            buttons: [...root.querySelectorAll('.plyr__controls button')].map(button => button.getBoundingClientRect().height),
-                            fullscreen: Boolean(root.querySelector('[data-plyr="fullscreen"]')),
-                            volume: Boolean(root.querySelector('[data-plyr="volume"]')),
+                            buttons: [...root.querySelectorAll('.videojs-controls [role=button]')].map(button => button.getBoundingClientRect().height),
+                            fullscreen: Boolean(root.querySelector('media-fullscreen-button')),
+                            volume: Boolean(root.querySelector('media-volume-slider')),
                             statusPosition: getComputedStyle(status).position,
                             beforeStatus,
                             afterStatus,
@@ -183,6 +184,10 @@ def main() -> None:
                         }"""
                     )
                     assert not errors
+                    if artifacts := os.environ.get("TUYA_TEST_ARTIFACT_DIR"):
+                        destination = Path(artifacts)
+                        destination.mkdir(parents=True, exist_ok=True)
+                        page.screenshot(path=str(destination / f"videojs-player-{width}.jpg"), type="jpeg", quality=60)
                     race = page.evaluate("""async () => {
                       const results = [];
                       for (const fail of [false, true]) {

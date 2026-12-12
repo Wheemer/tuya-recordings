@@ -24,6 +24,7 @@ def test_panel_reload_does_not_register_static_route_twice(monkeypatch):
     assets = register.await_args.args[0]
     assert assets[0].url_path.endswith(f"/panel-{revision}.js")
     assert assets[1].url_path.endswith(f"/camera-player-{revision}.js")
+    assert assets[2].url_path.endswith(f"/player-controls-{revision}.js")
     assert panel.await_args.kwargs["module_url"] == assets[0].url_path
     assert panel.await_args.kwargs["webcomponent_name"].endswith(f"-{revision}")
 
@@ -31,7 +32,10 @@ def test_panel_reload_does_not_register_static_route_twice(monkeypatch):
 def test_frontend_revision_changes_with_version_and_assets(tmp_path):
     folder = tmp_path / "frontend"
     folder.mkdir()
-    files = (tmp_path / "manifest.json", folder / "panel.js", folder / "camera-player.js")
+    vendor = folder / "vendor"
+    vendor.mkdir()
+    files = (tmp_path / "manifest.json", folder / "panel.js", folder / "camera-player.js",
+             folder / "player-controls.js", vendor / "videojs.js")
     for file in files:
         file.write_text("before")
     for file in files:

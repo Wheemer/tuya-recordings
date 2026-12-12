@@ -1,11 +1,14 @@
-import './vendor/plyr/plyr.min.js';
+const assetRevision = new URL(import.meta.url).pathname.match(/camera-player-([a-f0-9]+)\.js$/)?.[1];
+const { createPlayerControls } = await import(assetRevision
+  ? `./player-controls-${assetRevision}.js`
+  : './player-controls.js?v=20261212-videojs');
 
-export const CAMERA_PLAYER_BUILD = '20261202-seek-reconciliation';
+export const CAMERA_PLAYER_BUILD = '20261212-videojs';
 
-// Plyr owns presentation; camera seeks remain signed, serialized server requests.
+// Video.js owns presentation; camera seeks remain signed, serialized server requests.
 export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
-  if (video.plyr) {
-    video.plyr.destroy();
+  if (video.cameraPlayerCleanup) {
+    video.cameraPlayerCleanup();
   }
   let offset = 0;
   let paused = false;
@@ -80,7 +83,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
   };
   const status = video.parentElement.querySelector('[role="status"]');
   const setLoading = loading => {
-    player?.elements?.container?.classList.toggle('plyr--loading', Boolean(loading));
+    player?.classList.toggle('videojs-loading', Boolean(loading));
   };
   const position = () => {
     const time = Number(video.currentTime) || 0;
@@ -843,35 +846,11 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     audioNextTime = startTime + buffer.duration;
   };
   debug('controls-create');
-  player = new window.Plyr(video, {
-    controls: continuous
-      ? ['play', 'mute', 'volume', 'fullscreen']
-      : ['play', 'progress', 'current-time', 'duration', 'mute', 'volume', 'fullscreen'],
-    iconUrl: new URL('./vendor/plyr/plyr.svg', import.meta.url).href,
-    loadSprite: false,
-    storage: { enabled: false },
-    keyboard: { focused: false, global: false },
-    fullscreen: { enabled: true, fallback: true, iosNative: false },
-    hideControls: false,
-    ratio: '16:9',
-    duration: clip.duration,
-    invertTime: false,
-    toggleInvert: false,
-    settings: [],
-    listeners: clip.cached ? {} : {
-      play: () => {
-        if (paused || !active()) {
-          resume(!continuous && offset >= clip.duration ? 0 : offset);
-          return false;
-        }
-        // video.play() emits this event after the native stream's first
-        // fragment is appended. Let that programmatic start proceed instead
-        // of interpreting it as another toggle and tearing the stream down.
-        return true;
-      },
-    },
+  player = createPlayerControls(video, {
+    continuous, cached: clip.cached, duration: clip.duration,
+    toggle: toggleRemotePlayback, seek: time => resume(time),
   });
-  debug('controls-ready', {enhanced: Boolean(player.supported?.ui)});
+  debug('controls-ready', {enhanced: Boolean(player)});
   const controller = new AbortController();
   attachVideoZoom(video, controller.signal);
   const on = (target, event, callback, settings) =>
@@ -943,6 +922,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     // The old MediaSource can emit one last timeupdate after a timeline seek.
     // Do not let that stale position pull the ruler away from the user's drop.
     if (streamStarting || video.parentElement.classList.contains('camera-player--switching')) return;
+    player.updatePosition(position());
     options.onPosition?.(clip.start + position());
     if (isControlledStream && !continuous && !paused && offset + (Number(video.currentTime) || 0) >= clip.duration) {
       finishPlayback();
@@ -1031,10 +1011,12 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     revision++;
     controller.abort();
     release();
-    if (video.plyr === player) {
+    if (video.cameraPlayer === player) {
       player.destroy();
     }
+    if (video.cameraPlayerCleanup === dispose) delete video.cameraPlayerCleanup;
   };
+  video.cameraPlayerCleanup = dispose;
   dispose.pause = pause;
   dispose.snapshot = () => ({
     time: clip.start + (clip.cached && video.readyState < 1 ? initialOffset : position()),
@@ -1051,7 +1033,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
 }
 
 function attachVideoZoom(video, signal) {
-  const surface = video.closest('.plyr__video-wrapper');
+  const surface = video.closest('.videojs-surface');
   if (!surface) return;
   const pointers = new Map();
   let scale = 1;

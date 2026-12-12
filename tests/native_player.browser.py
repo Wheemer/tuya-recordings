@@ -132,7 +132,33 @@ def record(kind: int, timestamp: int, payload: bytes = b"") -> bytes:
     return HEADER.pack(kind, timestamp, len(payload)) + payload
 
 
-def main(audio_codec: str = "pcm_s16le") -> None:
+def check_videojs_controls(page):
+    page.locator("media-mute-button").click()
+    page.wait_for_function("document.querySelector('video').muted")
+    page.locator("media-mute-button").click()
+    page.wait_for_function("!document.querySelector('video').muted")
+    page.get_by_role("slider", name="Volume", exact=True).focus()
+    page.keyboard.press("Home")
+    page.wait_for_function("document.querySelector('video').volume === 0")
+    page.keyboard.press("End")
+    page.wait_for_function("document.querySelector('video').volume === 1")
+    if page.locator(".videojs-fullwindow").count():
+        before = page.evaluate("document.querySelector('video').currentTime")
+        page.evaluate("window.fullWindowSource = document.querySelector('video').src")
+        page.locator(".videojs-fullwindow").click()
+        page.wait_for_selector("dialog[open]")
+        page.wait_for_function("before => document.querySelector('video').currentTime > before + 0.1", arg=before)
+        page.keyboard.press("Escape")
+        page.wait_for_selector("dialog", state="detached")
+        assert page.evaluate("document.querySelector('video').src === window.fullWindowSource")
+    else:
+        page.locator("media-fullscreen-button").click()
+        page.wait_for_function("document.fullscreenElement?.tagName === 'MEDIA-CONTAINER'")
+        page.evaluate("document.exitFullscreen()")
+        page.wait_for_function("!document.fullscreenElement")
+
+
+def main(audio_codec: str = "pcm_s16le", fullscreen_fallback: bool = False) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         stream = native_browser_stream(Path(temporary) / "fixture.h264", audio_codec)
         # Deliver enough fragments to start Chromium, then withhold the rest
@@ -218,6 +244,12 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                     args=["--autoplay-policy=no-user-gesture-required"],
                 )
                 page = browser.new_page(viewport={"width": 390, "height": 844})
+                if fullscreen_fallback:
+                    page.add_init_script("""
+                      Object.defineProperty(document, 'fullscreenEnabled', {value:false});
+                      delete Element.prototype.moveBefore;
+                      delete DocumentFragment.prototype.moveBefore;
+                    """)
                 errors: list[str] = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(f"http://127.0.0.1:{server.server_port}/")
@@ -330,7 +362,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                 )
                 assert result is True
                 page.wait_for_function(
-                    "document.querySelector('.plyr')?.classList.contains('plyr--loading')",
+                    "document.querySelector('.videojs-player')?.classList.contains('videojs-loading')",
                     timeout=2_000,
                 )
                 loading_seen = True
@@ -355,7 +387,18 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                 page.evaluate(
                     """async () => {
                       const video = document.querySelector('video');
-                      window.initialPlayer = video.plyr;
+                      window.initialPlayer = video.cameraPlayer;
+                      const range = video.cameraPlayer.querySelector('.camera-seek');
+                      range.focus();
+                      video.cameraPlayer.updatePosition(0.5);
+                      if (Number(range.value) !== 0.5) throw new Error('Focused clip position stopped updating');
+                      range.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+                      video.cameraPlayer.updatePosition(1.5);
+                      if (Number(range.value) !== 0.5) throw new Error('Playback moved an active clip drag');
+                      window.dispatchEvent(new PointerEvent('pointerup'));
+                      video.cameraPlayer.updatePosition(1.5);
+                      if (Number(range.value) !== 1.5) throw new Error('Clip position stayed frozen after drag');
+                      range.blur();
                       window.disposePlayer.playClip({
                         cached: false,
                         duration: 3,
@@ -382,10 +425,10 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                         audioChannelCounts: window.audioChannelCounts,
                         videoFrameCallbacks: window.videoFrameCallbacks,
                         status: document.querySelector('[role=status]').textContent,
-                        plyr: Boolean(video.plyr),
-                        samePlayer: video.plyr === window.initialPlayer,
-                        controls: document.querySelectorAll('.plyr__controls button').length,
-                        loading: document.querySelector('.plyr').classList.contains('plyr--loading'),
+                        videojs: Boolean(video.cameraPlayer),
+                        samePlayer: video.cameraPlayer === window.initialPlayer,
+                        controls: document.querySelectorAll('.videojs-controls [role=button]').length,
+                        loading: document.querySelector('.videojs-player').classList.contains('videojs-loading'),
                         switching: video.parentElement.classList.contains('camera-player--switching'),
                         playingEvents: window.playerDebug.filter(event => event.phase === 'playing').length,
                       };
@@ -534,7 +577,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                         onPosition: position => { window.timelinePosition = position; },
                         debug: event => window.timelineDebug.push(event),
                       });
-                      window.timelinePlayer = video.plyr;
+                      window.timelinePlayer = video.cameraPlayer;
                     }""",
                     {name: base64.b64encode(value).decode() for name, value in timeline_streams.items()},
                 )
@@ -560,7 +603,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                       status: document.querySelector('[role=status]').textContent,
                       hasSource: Boolean(document.querySelector('video').getAttribute('src')),
                       position: window.timelinePosition,
-                      progress: Boolean(document.querySelector('[data-plyr="seek"]')),
+                      progress: Boolean(document.querySelector('media-time-slider')),
                     })"""
                 )
                 page.evaluate(
@@ -648,7 +691,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                     """() => ({
                       socketCount: window.timelineSockets.length,
                       actions: window.timelineActions,
-                      samePlayerAfterSeek: document.querySelector('video').plyr === window.timelinePlayer,
+                      samePlayerAfterSeek: document.querySelector('video').cameraPlayer === window.timelinePlayer,
                       debug: window.timelineDebug,
                     })"""
                 ))
@@ -681,7 +724,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                       video.dispatchEvent(new Event('waiting'));
                       await new Promise(resolve => setTimeout(resolve, 1700));
                       const stalledStatus = document.querySelector('[role=status]').textContent;
-                      const stalledLoading = document.querySelector('.plyr').classList.contains('plyr--loading');
+                      const stalledLoading = document.querySelector('.videojs-player').classList.contains('videojs-loading');
                       video.dispatchEvent(new Event('playing'));
                       await new Promise(resolve => setTimeout(resolve, 20));
                       return {
@@ -730,19 +773,20 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                 plain_resume = page.evaluate(
                     """async () => {
                       const video = document.querySelector('video');
-                      const before = video.plyr.currentTime;
+                      const before = video.cameraPlayer.currentTime;
                       const mediaBefore = video.currentTime;
                       const src = video.src;
                       const actionCount = window.timelineActions.length;
-                      window.disposePlayer.pause();
-                      const pausedPosition = video.plyr.currentTime;
+                      video.cameraPlayer.querySelector('media-play-button').click();
+                      const pausedPosition = video.cameraPlayer.currentTime;
                       await new Promise(resolve => setTimeout(resolve, 100));
-                      video.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+                      video.cameraPlayer.querySelector('media-play-button').dispatchEvent(
+                        new KeyboardEvent('keydown', {key: ' ', bubbles: true}));
                       await new Promise(resolve => setTimeout(resolve, 250));
                       return {before, mediaBefore, pausedPosition,
-                        after: video.plyr.currentTime, mediaAfter: video.currentTime,
+                        after: video.cameraPlayer.currentTime, mediaAfter: video.currentTime,
                         sameSource: src === video.src,
-                        samePlayer: video.plyr === window.timelinePlayer,
+                        samePlayer: video.cameraPlayer === window.timelinePlayer,
                         sockets: window.timelineSockets.length,
                         actions: window.timelineActions.slice(actionCount)};
                     }"""
@@ -753,12 +797,13 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                 assert plain_resume["sameSource"] and plain_resume["samePlayer"], plain_resume
                 assert plain_resume["sockets"] == 1, plain_resume
                 assert plain_resume["actions"] == [{"action": "pause"}, {"action": "resume"}], plain_resume
+                check_videojs_controls(page)
                 stale_restart = page.evaluate(
                     """async () => {
                       const video = document.querySelector('video');
-                      const plyr = video.plyr;
-                      const originalDestroy = plyr.destroy.bind(plyr);
-                      plyr.destroy = () => {
+                      const videojs = video.cameraPlayer;
+                      const originalDestroy = videojs.destroy.bind(videojs);
+                      videojs.destroy = () => {
                         video.removeAttribute('src');
                         video.dispatchEvent(new Event('play'));
                         originalDestroy();
@@ -790,7 +835,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
                     cached:false, start:100, end:103, duration:3, playback_url:'/unsupported',
                     stream_transport:'native',
                   }, async path => path, {autoplay:true});
-                  const target = video.closest('.plyr__video-wrapper');
+                  const target = video.closest('.videojs-surface');
                   const wheel = deltaY => target.dispatchEvent(new WheelEvent('wheel', {
                     ctrlKey:true, deltaY, clientX:300, clientY:150, cancelable:true,
                   }));
@@ -868,7 +913,7 @@ def main(audio_codec: str = "pcm_s16le") -> None:
         "/stallstream?position=300&transport=native",
     ]
     assert not errors
-    assert report["plyr"] and report["controls"] >= 3
+    assert report["videojs"] and report["controls"] >= 3
     assert report["samePlayer"] is True
     assert loading_seen is True
     assert switching_seen is True
@@ -935,6 +980,8 @@ def main(audio_codec: str = "pcm_s16le") -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--audio-codec", choices=("all", "pcm_s16le", "g711u"), default="all")
-    selected = parser.parse_args().audio_codec
+    parser.add_argument("--fullscreen-fallback", action="store_true")
+    arguments = parser.parse_args()
+    selected = arguments.audio_codec
     for codec in ("pcm_s16le", "g711u") if selected == "all" else (selected,):
-        main(codec)
+        main(codec, arguments.fullscreen_fallback)
