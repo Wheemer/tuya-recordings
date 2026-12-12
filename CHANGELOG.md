@@ -1,5 +1,12 @@
 # Changelog
 
+## Tuya Recordings v0.4.22 (2026-12-12)
+
+- Replace Plyr with locally bundled Video.js 10.9 controls, preserving native and cached playback, audio, seeking, and video zoom.
+- Retain keyboard controls, fullscreen, and full-window fallback across desktop and mobile layouts.
+- Refresh player and controls module URLs on reload to avoid stale frontend assets.
+- Update TinyTuya to 1.21.2 and refresh media, browser, and development dependencies without raising minimum Home Assistant support.
+
 ## Tuya Recordings v0.4.21 (2026-12-11)
 
 - Use advertised LAN signaling support independently of optional camera wake metadata.
