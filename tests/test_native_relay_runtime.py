@@ -101,17 +101,31 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
     assert playback.stop_count == 1
 
 
-@pytest.mark.parametrize("with_audio, dropped_audio, download_wire,native_requested", [
-    (False, False, None, False), (True, False, None, False), (False, True, None, False),
-    (True, False, (11, 0), True), (True, False, (100, 8), True), (True, False, (100, 16), True),
-    (True, False, None, True), (False, False, None, True),
+@pytest.mark.parametrize("with_audio, dropped_audio, download_wire,native_requested,large_video", [
+    (False, False, None, False, False), (True, False, None, False, False), (False, True, None, False, False),
+    (True, False, (11, 0), True, False), (True, False, (100, 8), True, False),
+    (True, False, (100, 16), True, False),
+    (True, False, None, True, False), (False, False, None, True, False),
+    (True, False, (11, 0), True, True), (True, False, (100, 8), True, True),
+    (True, False, (100, 16), True, True),
 ])
 def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
-    tmp_path, monkeypatch, caplog, with_audio, dropped_audio, download_wire, native_requested,
+    tmp_path, monkeypatch, caplog, with_audio, dropped_audio, download_wire, native_requested, large_video,
 ):
+    import hashlib
     import subprocess
     from types import SimpleNamespace
     import av
+
+    def picture_hash(frame):
+        digest = hashlib.sha256()
+        for plane in frame.planes:
+            pixels = bytes(plane)
+            for row in range(plane.height):
+                offset = row * plane.line_size
+                digest.update(pixels[offset:offset + plane.width])
+        return digest.digest()
+
     from custom_components.tuya_recordings import client as module
     from custom_components.tuya_recordings.lib.commands import CameraCommandQueue
     from custom_components.tuya_recordings.lib.native_playback import NativePlaybackSessionRunner
@@ -128,13 +142,22 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
     )
 
     raw = tmp_path / "source.h264"
+    source_filter = (
+        "nullsrc=size=1280x720:rate=5:duration=1,geq=lum='random(1)*255':cb='random(2)*255':cr='random(3)*255'"
+        if large_video else "testsrc=size=160x90:rate=5:duration=1"
+    )
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                    "testsrc=size=160x90:rate=5:duration=1", "-pix_fmt", "yuv420p",
-                    "-c:v", "libx264", "-bf", "0", "-y", str(raw)],
+                    source_filter, "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-qp", "0" if large_video else "23",
+                    "-bf", "0", "-y", str(raw)],
                    check=True, timeout=20)
     with av.open(str(raw), format="h264") as source:
         packets = [bytes(packet) for packet in source.demux(video=0) if packet.size]
     assert len(packets) == 5
+    if large_video:
+        assert max(map(len, packets)) > 1024 * 1024
+    with av.open(str(raw), format="h264") as source:
+        expected_pictures = [picture_hash(frame) for frame in source.decode(video=0)]
 
     def packet(payload, kind, timestamp):
         frame = wire_frame(payload, frame_type=kind, codec=133 if kind == 3 else None)
@@ -305,9 +328,14 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
         with av.open(str(output)) as saved:
             pictures = list(saved.decode(video=0))
             assert len(pictures) == 5
+            assert [picture_hash(frame) for frame in pictures] == expected_pictures
+            assert (pictures[0].width, pictures[0].height) == ((1280, 720) if large_video else (160, 90))
             assert [float(frame.pts * frame.time_base) for frame in pictures] == pytest.approx(
                 [0, 0.2, 0.4, 0.6, 0.8], abs=0.001,
             )
+        with av.open(str(output)) as saved:
+            if with_audio:
+                assert sum(frame.samples for frame in saved.decode(audio=0)) > 0
         with av.open(str(output)) as saved:
             assert saved.streams.video[0].codec_context.name == "h264"
             if with_audio:
