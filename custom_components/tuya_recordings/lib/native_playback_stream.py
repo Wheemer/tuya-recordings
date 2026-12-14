@@ -8,6 +8,7 @@ from dataclasses import dataclass
 PLAYBACK_HEADER_BYTES = 32
 PLAYBACK_CODEC_INFO_BYTES = 60
 PLAYBACK_MAX_PAYLOAD_BYTES = 1024 * 1024
+DOWNLOAD_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 PLAYBACK_AUDIO_FRAME_TYPE = 3
 
 _SAMPLE_RATES = (
@@ -108,7 +109,9 @@ class NativePlaybackStreamParser:
             if payload_length > self._max_payload_bytes:
                 self._buffer.clear()
                 raise NativePlaybackStreamError(
-                    f"Native playback payload exceeds {self._max_payload_bytes} bytes"
+                    f"Native playback payload exceeds {self._max_payload_bytes} bytes "
+                    f"(declared={payload_length}, frame_type={frame_type}, "
+                    f"codec_info={info_flag}, request_id={fields[4]})"
                 )
             info_size = PLAYBACK_CODEC_INFO_BYTES if info_flag else 0
             total = PLAYBACK_HEADER_BYTES + info_size + payload_length
@@ -160,7 +163,9 @@ class NativeDownloadStreamParser(NativePlaybackStreamParser):
     _codec_header = struct.Struct("<6H")
     _timestamp_word_order = (1, 0)
 
-    def __init__(self, task_id: int, *, max_payload_bytes: int = PLAYBACK_MAX_PAYLOAD_BYTES) -> None:
+    def __init__(self, task_id: int, *, max_payload_bytes: int = DOWNLOAD_MAX_PAYLOAD_BYTES) -> None:
+        # The SDK's 1 MiB allocation is initial capacity: its download reader
+        # reallocates to the declared size. Retain our packet-cache safety cap.
         super().__init__(max_payload_bytes=max_payload_bytes)
         if not 0 <= task_id <= 0xFFFF:
             raise NativePlaybackStreamError("Native download task ID must fit in 16 bits")

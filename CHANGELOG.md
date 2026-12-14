@@ -1,5 +1,10 @@
 # Changelog
 
+## Tuya Recordings v0.4.23-1 (2026-12-14)
+
+- Fix Media Sync downloads aborting on frames larger than 1 MiB by following the APK's growing download buffer, bounded at 8 MiB.
+- Include the declared frame size and header fields in download-framing errors.
+
 ## Tuya Recordings v0.4.22 (2026-12-12)
 
 - Replace Plyr with locally bundled Video.js 10.9 controls, preserving native and cached playback, audio, seeking, and video zoom.

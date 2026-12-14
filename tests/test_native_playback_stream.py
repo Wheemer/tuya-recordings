@@ -3,6 +3,7 @@ import struct
 import pytest
 
 from custom_components.tuya_recordings.lib.native_playback_stream import (
+    DOWNLOAD_MAX_PAYLOAD_BYTES,
     PLAYBACK_AUDIO_FRAME_TYPE,
     PLAYBACK_CODEC_INFO_BYTES,
     PLAYBACK_MAX_PAYLOAD_BYTES,
@@ -45,13 +46,42 @@ def test_download_diagnostics_distinguish_silence_partial_and_invalid_records():
     assert "records=0, bytes=0" in parser.diagnostics
     assert parser.feed(b"abc") == []
     assert "buffered=3" in parser.diagnostics
-    malformed = struct.pack("<HH7I", 1, 0, PLAYBACK_MAX_PAYLOAD_BYTES + 1, *([0] * 6))
+    malformed = struct.pack("<HH7I", 1, 0, DOWNLOAD_MAX_PAYLOAD_BYTES + 1, *([0] * 6))
     parser = NativeDownloadStreamParser(7)
     with pytest.raises(NativePlaybackStreamError):
         parser.feed(malformed)
     assert parser.framing_errors == 1
     assert parser.bytes_received == len(malformed)
     assert parser.buffered_bytes == 0
+
+
+@pytest.mark.parametrize("size", [PLAYBACK_MAX_PAYLOAD_BYTES + 1, DOWNLOAD_MAX_PAYLOAD_BYTES])
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_download_reader_grows_past_sdk_initial_capacity(size, with_metadata):
+    payload = b"x" * size
+    metadata = struct.pack("<6H", 4, 8, 1, 1, 0, 0) + bytes(48) if with_metadata else b""
+    wire = struct.pack("<HHIQIIII", 1, bool(metadata), size, 1234, 0, 0, 7 << 16, 0)
+    wire += metadata + payload
+    parser = NativeDownloadStreamParser(7)
+    frames = []
+    for offset in range(0, len(wire), 65521):
+        frames.extend(parser.feed(wire[offset:offset + 65521]))
+    parser.finish()
+    assert len(frames) == 1
+    assert frames[0].payload == payload
+    assert parser.video_frames == 1
+    assert parser.buffered_bytes == parser.framing_errors == 0
+
+
+def test_download_oversize_diagnostics_and_playback_limit_remain_bounded():
+    size = DOWNLOAD_MAX_PAYLOAD_BYTES + 1
+    parser = NativeDownloadStreamParser(7)
+    wire = struct.pack("<HH7I", 1, 0, size, 0, 0, 0, 0, 7 << 16, 0)
+    with pytest.raises(NativePlaybackStreamError, match=f"declared={size}"):
+        parser.feed(wire)
+    assert parser.buffered_bytes == 0
+    with pytest.raises(NativePlaybackStreamError, match="exceeds 1048576"):
+        NativePlaybackStreamParser().feed(frame(b"x" * (PLAYBACK_MAX_PAYLOAD_BYTES + 1)))
 
 
 def frame(payload=b"encoded", *, frame_type=1, info=None, fields=(2, 3, 4, 5, 6, 7)):
