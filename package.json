@@ -5,6 +5,6 @@
   "devDependencies": {
     "@videojs/html": "10.9.0",
     "esbuild": "0.28.2",
-    "vis-timeline": "8.6.0"
+    "vis-timeline": "8.6.1"
   }
 }
