@@ -794,6 +794,7 @@ class NativeRelayPlaybackSession:
             moto_id=self._stream_config.moto_id if self._stream_config else "",
             on_failure=self._on_signaling_failure,
             account_topics=self._account_topics,
+            dp_query_device_id=self._native_config.sd_status_mqtt_device_id,
         )
     async def _connect_auxiliary_mqtt(self, session_id: str) -> None:
         """Subscribe for answers without making broker availability a LAN gate."""
@@ -997,7 +998,11 @@ class NativeRelayPlaybackSession:
             route = config.sd_status_lan_error_route
             if route not in {"mqtt", "http"}:
                 raise NativeRelayPlaybackError(
-                    f"Camera SD status query route is unavailable after LAN failure ({self.transport_diagnostics})"
+                    "Camera SD status query route is unavailable after LAN failure; "
+                    "no supported fallback is available. "
+                    "Check LAN discovery and camera reachability; Docker Container installations "
+                    "should use host networking, not only publish port 8123 "
+                    f"({self.transport_diagnostics})"
                 )
             dp = config.sd_status_lan_dp
             use_mqtt = route == "mqtt"

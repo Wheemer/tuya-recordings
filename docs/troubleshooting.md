@@ -21,6 +21,30 @@
   camera-backed catalog and timeline work.
 - Check [browser codec compatibility](playback-and-caching.md#codec-compatibility).
 
+## Home Assistant Container And LAN Discovery
+
+Tuya Recordings needs a reachable local camera network for LAN discovery,
+SD-status queries on some camera models, and local video delivery. For Linux
+Home Assistant Container installations, use `network_mode: host` in Compose
+or `--network=host`, as in the
+[official installation guide](https://www.home-assistant.io/installation/linux#install-home-assistant-container).
+Publishing only TCP port 8123 on a Docker bridge does not forward discovery
+broadcasts. UDP port mappings alone are not a guaranteed substitute for LAN
+broadcast reachability or the negotiated media path.
+
+If discovery still receives no response with host networking, check camera
+power, Wi-Fi/client isolation, VLAN routing, and firewall rules. A sleeping
+battery camera may not answer discovery even when cloud inventory says online.
+Host networking addresses container isolation; it does not prove the camera is
+awake or reachable.
+
+Some legacy cameras initially select LAN-only SD-status queries. When LAN
+dispatch fails, supported MQTT versions use the APK's fallback command and
+legacy payload format where required. Playback still requires a valid SD-status
+report; a broker acknowledgment alone does not satisfy the safety check.
+`lan=not_selected_by_policy` describes the signaling route; inspect
+`sd_status_send_route` and LAN connection diagnostics for the SD-status route.
+
 ## Person Marker Is Missing Or Not Expected
 
 The marker requires both an explicit camera person-event time and a matching
