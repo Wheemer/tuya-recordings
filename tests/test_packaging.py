@@ -47,7 +47,9 @@ def test_native_transport_is_vendored_and_not_downloaded_from_pypi():
     assert "tuya" in manifest["after_dependencies"]
     assert "ffmpeg" in dependencies
     assert "localtuya" not in dependencies
-    assert "tinytuya==1.21.2" in requirements
+    assert "tinytuya==1.22.0" in requirements
+    test_requirements = (INTEGRATION.parents[1] / "requirements-test.txt").read_text().splitlines()
+    assert next(item for item in requirements if item.startswith("tinytuya==")) in test_requirements
 
 
 def test_manifest_order_and_config_entry_only_schema():
