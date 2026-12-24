@@ -1,5 +1,11 @@
 # Changelog
 
+## Tuya Recordings v0.4.23-2 (2026-12-23)
+
+- Complete camera connection metadata during QR setup and reauthorization, without requiring a manual inventory refresh first.
+- Follow the APK's legacy MQTT SD-status fallback after LAN delivery fails, while retaining LAN-first routing and battery-safety checks.
+- Clarify LAN discovery failures and document Docker host-networking requirements and limitations.
+
 ## Tuya Recordings v0.4.23-1 (2026-12-14)
 
 - Fix Media Sync downloads aborting on frames larger than 1 MiB by following the APK's growing download buffer, bounded at 8 MiB.

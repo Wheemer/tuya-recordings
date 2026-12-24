@@ -67,6 +67,7 @@ def test_provider_uses_apk_connection_config_and_normalizes_session_config(profi
         app_profile_id=profile,
         wake_capability_lookup=lambda _: {
             "capability": "remote", "direct": True, "sd_low_power": True,
+            "sd_status_mqtt_device_id": True,
         },
     )
     config = provider.session_config("dev123")
@@ -81,6 +82,7 @@ def test_provider_uses_apk_connection_config_and_normalizes_session_config(profi
     assert config.dev_id == "dev123"
     assert config.wake_capability == "remote"
     assert config.sd_low_power_wake is True
+    assert config.sd_status_mqtt_device_id is True
     assert config.trace_id == "ipc_p2p_android_dev123_1234"
     assert config.derived_password == derive_native_password("camera-password", "local-key")
 

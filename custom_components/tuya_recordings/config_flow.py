@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 from pathlib import PurePosixPath
 
@@ -142,7 +143,7 @@ class TuyaRecordingsConfigFlow(ConfigFlow, domain=DOMAIN):
                 device_protocol_versions,
                 native_devices,
             ) = await self.hass.async_add_executor_job(
-                self._native_gateway.device_connection_inventory_data,
+                partial(self._native_gateway.device_connection_inventory_data, refresh_protocols=True),
                 saved_session,
             )
         except NativeGatewayError:
