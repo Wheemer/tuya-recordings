@@ -425,7 +425,7 @@ class Peer:
     + [(mode, False, True) for mode in ("no_answer_udp", "sd_silence", "no_answer_udp_silent_control", "offline_report_http")]
     + [(mode, False, automatic) for mode in ("cooldown_ready", "cooldown_sd_silence", "cooldown_lan_after_wake") for automatic in (False, True)]
     + [("play_mode", True, False), ("checked_peer_udp", True, False), ("endpoint_race", True, False), ("late_tcp_answer", True, False), ("lan_connect_fallback", True, False), ("lossy_seek", True, False)]
-    + [(mode, True, False) for mode in ("account_sd_report", "account_sd_silence", "account_wrong_device", "wake_resend", "paged_day")])
+    + [(mode, True, False) for mode in ("account_sd_report", "account_sd_silence", "account_wrong_device", "wake_resend", "paged_day", "legacy_lan_connect_fallback")])
 async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profile, mode, media, automatic, decodable_media, shared_commands=None, lan_key_reconnect=False):
     paged_day = mode == "paged_day"
     if paged_day:
@@ -439,7 +439,8 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
     account_sd_report = mode.startswith("account_")
     account_wrong_device = mode == "account_wrong_device"
     account_silence = mode == "account_sd_silence" or account_wrong_device
-    lan_connect_fallback = mode == "lan_connect_fallback" or account_sd_report
+    legacy_fallback = mode == "legacy_lan_connect_fallback"
+    lan_connect_fallback = mode == "lan_connect_fallback" or account_sd_report or legacy_fallback
     if lan_connect_fallback:
         mode = "sd_silence" if account_silence else "answer"
     late_tcp_answer = mode == "late_tcp_answer"
@@ -503,6 +504,9 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
             # HTTP route. Preserve the subscribed report listener throughout.
             config = replace(config, sd_status_lan_dp="110", sd_status_mqtt_dp="",
                              sd_status_http_dp="110", sd_status_lan_error_route="mqtt")
+            if legacy_fallback:
+                config = replace(config, mqtt_protocol_version="2.2", sd_status_http_dp="",
+                                 sd_status_mqtt_capable=False, sd_status_mqtt_device_id=True)
             class FailedLan:
                 diagnostics = "fixture socket unavailable"
                 def __init__(self, **kwargs): pass
@@ -749,7 +753,7 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                         return
                     if wake_resend:
                         assert self.sd_queries == 2
-                    if lan_connect_fallback:
+                    if lan_connect_fallback and not legacy_fallback:
                         # Independently inspect the APK PV2.3 GCM envelope,
                         # rather than accepting our own decoder's roundtrip.
                         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -759,7 +763,10 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                         assert decoded["protocol"] == 5
                         assert decoded["data"] == {"dps": {"110": None}}
                     assert not lan_after_wake, "Wake must reselect the available LAN route"
-                    assert qos == 1 and body == {"dps": {"110": None}}
+                    expected_query = {"dps": {"110": None}}
+                    if legacy_fallback:
+                        expected_query["devId"] = config.dev_id
+                    assert qos == 1 and body == expected_query
                     assert events == ["wake"]
                     events.append("SD status")
                     if mode == "answer" and media:
