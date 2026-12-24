@@ -311,6 +311,7 @@ class NativeAppGatewayClient:
                     row["sdStatusLanDp"] = dp
                     if route := _sd_status_lan_error_route(device):
                         row["sdStatusLanErrorRoute"] = route
+                        row["sdStatusMqttDeviceId"] = _sd_status_mqtt_device_id(device)
                 inventory.append(row)
                 if is_camera_inventory_record(row["category"], row["name"], product_id):
                     if event_ids := _playback_event_ids(device):
@@ -620,7 +621,7 @@ def _apply_sd_wake_metadata(
         return
     row["sdLowPowerWake"] = eligible
     row["sdStatusMqttCapable"] = bool(_sd_status_mqtt_dp({**device, "cloudOnline": True})) if eligible else False
-    for key in ("sdStatusMqttDp", "sdStatusHttpDp", "sdStatusLanDp", "sdStatusLanErrorRoute"):
+    for key in ("sdStatusMqttDp", "sdStatusHttpDp", "sdStatusLanDp", "sdStatusLanErrorRoute", "sdStatusMqttDeviceId"):
         row.pop(key, None)
     if not eligible:
         return
@@ -635,6 +636,7 @@ def _apply_sd_wake_metadata(
         row.pop("sdStatusLanErrorRoute", None)
         if route := _sd_status_lan_error_route(device):
             row["sdStatusLanErrorRoute"] = route
+            row["sdStatusMqttDeviceId"] = _sd_status_mqtt_device_id(device)
 
 
 def _has_lan_communication(device: dict[str, Any]) -> bool | None:
@@ -754,9 +756,29 @@ def _sd_status_lan_error_route(device: dict[str, Any]) -> str:
     pv = _device_mqtt_protocol_version(device)
     if pv == "1.0":
         return "http"
-    if pv in {"2.0", "2.1", "2.2", "2.3"} and _modern_dp_payload(device):
+    if pv in {"2.0", "2.1", "2.2", "2.3"}:
         return "mqtt"
     return ""
+
+
+def _sd_status_mqtt_device_id(device: dict[str, Any]) -> bool:
+    """Match sendCommand's legacy direct-device envelope branch."""
+    cadv = device.get("gatewayVerCAD") or device.get("cadv") or "0"
+    try:
+        version = tuple(int(part) for part in str(cadv).split("."))
+    except ValueError:
+        version = (0,)
+    product = device.get("productBean")
+    capability = product.get("capability", 0) if isinstance(product, dict) else 0
+    if type(capability) is not int:
+        capability = 0
+    mesh_or_zigbee = capability & (0x800 | 0x8000 | 0x1000 | 0x8000000 | 0x10000000)
+    radio_wifi = capability & (0x20000 | 0x4000) and capability & 1
+    structured = not device.get("virtual") and (
+        version >= (1, 0, 1) or mesh_or_zigbee
+        or (radio_wifi and device.get("nodeId") and device.get("parentDevId"))
+    )
+    return not (_modern_dp_payload(device) or structured)
 
 
 def _sd_status_http_dp(device: dict[str, Any]) -> str:

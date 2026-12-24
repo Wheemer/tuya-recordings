@@ -74,6 +74,7 @@ class MotoClient:
         moto_id: str = "",
         on_failure: Callable[[str], None] | None = None,
         account_topics: tuple[str, ...] = (),
+        dp_query_device_id: bool = False,
     ) -> None:
         """Bind the client to one device, one session and the callbacks that consume it."""
         if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
@@ -83,6 +84,7 @@ class MotoClient:
         self._identity = identity
         self._uid = uid
         self._device_id = device_id
+        self._dp_query_device_id = dp_query_device_id
         self._session_id = session_id
         self._key = local_key.encode()
         self._moto_id = moto_id
@@ -443,7 +445,12 @@ class MotoClient:
         self._dp_query_received_baseline = self._received
         started = time.monotonic()
         try:
-            await self._async_publish(_DP_QUERY_PROTOCOL, {"dps": {dp_id: None}})
+            payload: JsonObject = {"dps": {dp_id: None}}
+            if self._dp_query_device_id:
+                payload["devId"] = self._device_id
+                if self._protocol_version == "2.0":
+                    payload["gwId"] = self._device_id
+            await self._async_publish(_DP_QUERY_PROTOCOL, payload)
         except BaseException:
             self.dp_query_dispatch = "cancelled_or_failed"
             raise
