@@ -319,6 +319,12 @@ class Lan302Client:
         else:
             discovered = find_lan_device(self._device_id)
             ip_address = discovered.get("ip") if isinstance(discovered, dict) else None
+            if not isinstance(ip_address, str) or not ip_address:
+                raise NativeLanUnavailableError(
+                    "Camera LAN discovery received no address; check that Home Assistant can "
+                    "reach the camera's LAN broadcasts. For Docker Container installations, "
+                    "use host networking; publishing port 8123 does not enable LAN discovery"
+                )
             version = discovered.get("version") if isinstance(discovered, dict) else None
             try:
                 protocol_version = float(version)

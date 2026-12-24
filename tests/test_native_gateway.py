@@ -15,6 +15,7 @@ from custom_components.tuya_recordings.lib.native_gateway import (
     _sd_status_lan_dp,
     _sd_status_lan_error_route,
     _sd_status_mqtt_dp,
+    _sd_status_mqtt_device_id,
     _sd_status_schema_id,
     _wire_api_name,
     generate_device_fingerprint,
@@ -33,12 +34,25 @@ def test_sd_status_schema_id_matches_android_string_field_coercion(identifier, e
 
 @pytest.mark.parametrize(("pv", "cadv", "route"), [
     ("1.0", None, "http"), ("2.2", "1.0.2", "mqtt"), ("2.3", "1.1.0", "mqtt"),
-    ("2.2", "1.0.1", ""), ("2.1", "1.0.2", "mqtt"), ("1.1", "1.0.2", ""),
+    ("2.2", "1.0.1", "mqtt"), ("2.1", "1.0.2", "mqtt"), ("1.1", "1.0.2", ""),
+    ("2.2", None, "mqtt"), ("2.3", "1.0.0", "mqtt"),
     ("2.0", "1.0.2", "mqtt"),
     (None, "1.0.2", ""),
 ])
 def test_sd_status_lan_send_error_uses_verified_pv_branch(pv, cadv, route):
     assert _sd_status_lan_error_route({"pv": pv, "cadv": cadv, "cloudOnline": False}) == route
+
+
+@pytest.mark.parametrize("device,expected", [
+    ({}, True), ({"cadv": "1.0.0"}, True), ({"cadv": "1.0.1"}, False),
+    ({"gatewayVerCAD": "1.0.2"}, False), ({"productBean": {"capability": 0x800}}, False),
+    ({"productBean": {"capability": 0x1000}}, False), ({"cadv": "1.0.1", "virtual": True}, True),
+    ({"productBean": {"capability": 0x8000000}}, False),
+    ({"productBean": {"capability": 0x20001}, "nodeId": "node", "parentDevId": "hub"}, False),
+    ({"productBean": {"capability": 0x20001}}, True),
+])
+def test_legacy_mqtt_query_device_id_matches_apk_branch(device, expected):
+    assert _sd_status_mqtt_device_id(device) is expected
 
 
 @pytest.mark.parametrize(("modes", "online", "mqtt", "http"), [
