@@ -92,6 +92,7 @@ class NativeAppCameraConfigProvider:
             sd_status_http_dp = wake.get("sd_status_http_dp") if isinstance(wake, dict) else None
             sd_status_lan_dp = wake.get("sd_status_lan_dp") if isinstance(wake, dict) else None
             lan_error_route = wake.get("sd_status_lan_error_route") if isinstance(wake, dict) else None
+            mqtt_device_id = isinstance(wake, dict) and wake.get("sd_status_mqtt_device_id") is True
             mqtt_capable = isinstance(wake, dict) and wake.get("sd_status_mqtt_capable") is True
             lan_capable = isinstance(wake, dict) and wake.get("lan_signaling_capable") is True
             if isinstance(wake, dict):
@@ -115,6 +116,7 @@ class NativeAppCameraConfigProvider:
                 sd_status_lan_dp=sd_status_lan_dp if isinstance(sd_status_lan_dp, str) else "",
                 sd_status_lan_error_route=lan_error_route if isinstance(lan_error_route, str) else "",
                 sd_status_mqtt_capable=mqtt_capable,
+                sd_status_mqtt_device_id=mqtt_device_id,
             )
             if isinstance(person_ids, list):
                 config = replace(config, person_event_ids=tuple(

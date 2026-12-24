@@ -97,13 +97,17 @@ def test_lan_sd_query_uses_version_specific_apk_body(version):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", [3.3, 3.4, 3.5])
 @pytest.mark.parametrize("outcome", ["report", "delivery_failure", "ack_only"])
-async def test_actual_lan_query_to_sd_status_and_offer(monkeypatch, version, outcome):
+@pytest.mark.parametrize("legacy_pv", [None, "2.2", "2.3"])
+async def test_actual_lan_query_to_sd_status_and_offer(monkeypatch, version, outcome, legacy_pv):
     config = replace(
         camera_config(), wake_direct=True, wake_capability="low_power",
         sd_low_power_wake=True, sd_status_lan_dp="110",
         sd_status_mqtt_dp="110", sd_status_mqtt_capable=True,
         sd_status_lan_error_route="mqtt",
     )
+    if legacy_pv:
+        config = replace(config, mqtt_protocol_version=legacy_pv,
+                         sd_status_mqtt_device_id=True, sd_status_mqtt_dp="", sd_status_mqtt_capable=False)
     playback = playback_module.NativeRelayPlaybackSession(config, APP_SESSION)
     playback._on_demand_catalog = True
     playback._connector_wake_allowed = True
@@ -146,7 +150,7 @@ async def test_actual_lan_query_to_sd_status_and_offer(monkeypatch, version, out
                 events.append("wake")
                 reply = encode_payload(
                     config.local_key.encode(), 1, b"test",
-                    {"devId": config.dev_id, "online": True, "lowPowerConnect": True}, 1, 1, "2.3",
+                    {"devId": config.dev_id, "online": True, "lowPowerConnect": True}, 1, 1, config.mqtt_protocol_version,
                 )
                 self.queue.put_nowait(SimpleNamespace(topic="smart/mb/in/camera-device", payload=reply))
                 return
@@ -154,9 +158,12 @@ async def test_actual_lan_query_to_sd_status_and_offer(monkeypatch, version, out
             if protocol == 5:
                 assert outcome == "delivery_failure"
                 assert data["dps"] == {"110": None}
+                assert data.get("devId") == (config.dev_id if legacy_pv else None)
+                assert data.get("gwId") == (config.dev_id if legacy_pv == "2.0" else None)
+                assert "cid" not in data
                 events.append("mqtt-query")
                 reply = encode_payload(config.local_key.encode(), 2, b"test",
-                                       {"devId": config.dev_id, "dps": {"110": 1}}, 1, 4, "2.3")
+                                       {"devId": config.dev_id, "dps": {"110": 1}}, 1, 4, config.mqtt_protocol_version)
                 self.queue.put_nowait(SimpleNamespace(topic="smart/mb/in/camera-device", payload=reply))
             else:
                 assert protocol == 302 and data["header"]["type"] == "offer"
@@ -190,3 +197,21 @@ async def test_actual_lan_query_to_sd_status_and_offer(monkeypatch, version, out
     finally:
         await playback._moto.async_close()
     assert events[-1] == "mqtt-closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pv", ["2.0", "2.1", "2.2", "2.3"])
+async def test_legacy_dp_query_payload_matches_latest_apk(pv):
+    from unittest.mock import AsyncMock
+
+    client = object.__new__(moto_client.MotoClient)
+    client._protocol_version = pv
+    client._device_id = "camera"
+    client._dp_query_device_id = True
+    client._received = 0
+    client._async_publish = AsyncMock()
+    await client.async_send_dp_query("110")
+    expected = {"devId": "camera", "dps": {"110": None}}
+    if pv == "2.0":
+        expected["gwId"] = "camera"
+    client._async_publish.assert_awaited_once_with(5, expected)

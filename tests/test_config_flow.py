@@ -50,6 +50,33 @@ async def test_reauthorization_rejects_other_account_before_inventory_request():
     flow._native_gateway.device_connection_inventory_data.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reauth", [False, True])
+async def test_qr_authorization_enriches_camera_details_before_saving(monkeypatch, reauth):
+    from unittest.mock import AsyncMock, Mock
+
+    flow = TuyaRecordingsConfigFlow()
+    flow._pending_entry_data = {}
+    flow._reauth_entry = SimpleNamespace(data={"native_app_session": {"uid": "account"}}) if reauth else None
+    session = SimpleNamespace(sid="sid", ecode="ecode", uid="account", partner_identity="partner",
+                              mobile_mqtts_url="mqtt.example.test", device_fingerprint="fingerprint")
+    flow._native_authorization = SimpleNamespace(finish=AsyncMock(return_value=session))
+    gateway = Mock()
+    gateway.device_connection_inventory_data.return_value = (
+        {"camera": "key"}, {"camera": "2.2"},
+        [{"devId": "camera", "name": "Garden Solar Camera", "category": "sp", "sdLowPowerWake": True}],
+    )
+    flow._native_gateway = gateway
+    flow.hass = SimpleNamespace(async_add_executor_job=AsyncMock(side_effect=lambda fn, *args: fn(*args)))
+    monkeypatch.setattr(flow, "async_set_unique_id", AsyncMock())
+    monkeypatch.setattr(flow, "_abort_if_unique_id_configured", Mock())
+    monkeypatch.setattr(flow, "async_create_entry", lambda **kwargs: kwargs)
+    monkeypatch.setattr(flow, "async_update_reload_and_abort", lambda entry, **kwargs: {"data": kwargs["data_updates"]})
+    result = await flow.async_step_native_authorize({})
+    assert gateway.device_connection_inventory_data.call_args.kwargs == {"refresh_protocols": True}
+    assert result["data"]["device_protocol_versions"] == {"camera": "2.2"}
+
+
 def test_user_schema_is_frontend_serializable():
     converted = convert(_user_schema({}), custom_serializer=cv.custom_serializer)
 

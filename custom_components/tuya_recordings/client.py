@@ -153,6 +153,8 @@ def camera_wake_capabilities_from_native_devices(devices: list[dict[str, Any]]) 
             **({"sd_status_lan_dp": dp} if isinstance(dp := device.get("sdStatusLanDp"), str) else {}),
             **({"sd_status_lan_error_route": route}
                if isinstance(route := device.get("sdStatusLanErrorRoute"), str) else {}),
+            **({"sd_status_mqtt_device_id": device["sdStatusMqttDeviceId"]}
+               if type(device.get("sdStatusMqttDeviceId")) is bool else {}),
         } for device in devices
         if isinstance(dev_id := device.get("devId"), str) and dev_id in cameras
         and (type(eligible := device.get("sdLowPowerWake")) is bool
