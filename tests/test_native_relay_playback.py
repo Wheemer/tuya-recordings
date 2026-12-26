@@ -15,7 +15,10 @@ from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.crypto import (
 import custom_components.tuya_recordings.lib.native_relay_playback as relay_module
 from custom_components.tuya_recordings.lib.native_playback_stream import (
     PLAYBACK_CODEC_INFO_BYTES,
+    NativeDownloadStreamParser,
 )
+
+
 from custom_components.tuya_recordings.lib.native_relay_playback import (
     NativeRelayPlaybackError,
     NativeRelayPlaybackSession,
@@ -27,6 +30,20 @@ from custom_components.tuya_recordings.lib.native_session import (
 
 OFFER_KEY = bytes(range(16))
 ANSWER_KEY = bytes(range(16, 32))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", [b"short", bytes(32), bytes(33)])
+async def test_download_transport_decryption_fails_closed_before_frame_parsing(record):
+    playback = NativeRelayPlaybackSession(camera_config(), APP_SESSION)
+    playback._ended = asyncio.get_running_loop().create_future()
+    playback._download_parser = NativeDownloadStreamParser(2)
+    playback._on_download_record(record, bytes(range(16)))
+    assert playback._ended.done()
+    assert "Invalid SD download transport record" in str(playback._ended.result())
+    assert playback._download_wire_records == playback._download_decrypt_failures == 1
+    assert playback._download_parser.records_received == 0
+    assert playback._media_frames.empty()
 
 
 @pytest.mark.asyncio

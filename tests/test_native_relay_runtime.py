@@ -101,16 +101,20 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
     assert playback.stop_count == 1
 
 
-@pytest.mark.parametrize("with_audio, dropped_audio, download_wire,native_requested,large_video", [
-    (False, False, None, False, False), (True, False, None, False, False), (False, True, None, False, False),
-    (True, False, (11, 0), True, False), (True, False, (100, 8), True, False),
-    (True, False, (100, 16), True, False),
-    (True, False, None, True, False), (False, False, None, True, False),
-    (True, False, (11, 0), True, True), (True, False, (100, 8), True, True),
-    (True, False, (100, 16), True, True),
+@pytest.mark.parametrize("stream_fragment", [0, 1])
+@pytest.mark.parametrize("with_audio, dropped_audio, download_wire,native_requested,large_video,reporter_codecs", [
+    (False, False, None, False, False, False), (True, False, None, False, False, False),
+    (False, True, None, False, False, False),
+    (True, False, (11, 0), True, False, False), (True, False, (100, 8), True, False, False),
+    (True, False, (100, 16), True, False, False),
+    (True, False, None, True, False, False), (False, False, None, True, False, False),
+    (True, False, (11, 0), True, True, False), (True, False, (100, 8), True, True, False),
+    (True, False, (100, 16), True, True, False),
+    (True, False, (100, 8), True, False, True),
 ])
 def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
-    tmp_path, monkeypatch, caplog, with_audio, dropped_audio, download_wire, native_requested, large_video,
+    tmp_path, monkeypatch, caplog, with_audio, dropped_audio, download_wire, native_requested, large_video, stream_fragment,
+    reporter_codecs,
 ):
     import hashlib
     import subprocess
@@ -141,22 +145,23 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
         build_segment,
     )
 
-    raw = tmp_path / "source.h264"
+    video_format = "hevc" if reporter_codecs else "h264"
+    raw = tmp_path / f"source.{video_format}"
     source_filter = (
         "nullsrc=size=1280x720:rate=5:duration=1,geq=lum='random(1)*255':cb='random(2)*255':cr='random(3)*255'"
         if large_video else "testsrc=size=160x90:rate=5:duration=1"
     )
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                     source_filter, "-pix_fmt", "yuv420p",
-                    "-c:v", "libx264", "-qp", "0" if large_video else "23",
+                    "-c:v", "libx265" if reporter_codecs else "libx264", "-qp", "0" if large_video else "23",
                     "-bf", "0", "-y", str(raw)],
                    check=True, timeout=20)
-    with av.open(str(raw), format="h264") as source:
+    with av.open(str(raw), format=video_format) as source:
         packets = [bytes(packet) for packet in source.demux(video=0) if packet.size]
     assert len(packets) == 5
     if large_video:
         assert max(map(len, packets)) > 1024 * 1024
-    with av.open(str(raw), format="h264") as source:
+    with av.open(str(raw), format=video_format) as source:
         expected_pictures = [picture_hash(frame) for frame in source.decode(video=0)]
 
     def packet(payload, kind, timestamp):
@@ -229,6 +234,7 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
 
         relay.query_recordings = query_recordings
         key = bytes(range(16))
+        relay._receive_key = lambda: key
         secret = "0123456789abcdef"
         if download_wire == (100, 16):
             runtime.media_secrets = SimpleNamespace(secret=lambda _: secret)
@@ -245,7 +251,9 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
             assert (start, end) == (request.start, request.end)
             if download_wire != (100, 16):
                 control(req, *download_wire, struct.pack(
-                    "<11I", 0, 0, 0, 0, 0, 133, 0, 0, 0, 0, 3 if download_wire == (11, 0) else 1,
+                    "<11I", 0, 20 if reporter_codecs else 18, 15, 2304, 1296,
+                    129 if reporter_codecs else 133, 0, 0, int(reporter_codecs),
+                    0, 3 if download_wire == (11, 0) else 1,
                 ))
             else:
                 control(req, *download_wire, struct.pack("<3I", 0, 0, 1))
@@ -264,11 +272,25 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
                     encryptor = Cipher(algorithms.AES(secret.encode()), modes.CBC(iv)).encryptor()
                     data = encryptor.update(data + bytes([padding]) * padding) + encryptor.finalize()
                 wire = struct.pack("<HHIQIIII", kind, bool(info), len(data), timestamp, 0, 0, task, 0) + info + data
+                segments = []
                 for offset in range(0, len(wire), 900):
-                    relay._session.input_segment(build_segment(
-                        3, CMD_PUSH, 0, 128, 0, sequence_number, 0, wire[offset:offset + 900],
+                    # Native ikcp_parse_data decrypts each PUSH before its
+                    # byte-stream reader sees the ordered frame bytes.
+                    chunk = wire[offset:offset + 900]
+                    iv = sequence_number.to_bytes(16, "little")
+                    padding = 16 - len(chunk) % 16
+                    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+                    transport_record = iv + encryptor.update(chunk + bytes([padding]) * padding) + encryptor.finalize()
+                    segments.append(build_segment(
+                        3, CMD_PUSH, stream_fragment, 128, 0, sequence_number, 0,
+                        transport_record,
                     ))
                     sequence_number += 1
+                for offset in range(0, len(segments), 2):
+                    pair = segments[offset:offset + 2]
+                    for segment in reversed(pair):
+                        relay._session.input_segment(segment)
+                    relay._session.input_segment(pair[0])
 
             frame(1, start * 1000, packets[0], req + 0x10000)
             for index, video in enumerate(packets):
@@ -337,9 +359,9 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
             if with_audio:
                 assert sum(frame.samples for frame in saved.decode(audio=0)) > 0
         with av.open(str(output)) as saved:
-            assert saved.streams.video[0].codec_context.name == "h264"
+            assert saved.streams.video[0].codec_context.name == video_format
             if with_audio:
-                assert saved.streams.audio[0].codec_context.name == "pcm_mulaw"
+                assert saved.streams.audio[0].codec_context.name == ("pcm_s16le" if reporter_codecs else "pcm_mulaw")
                 assert b"".join(bytes(packet) for packet in saved.demux(audio=0) if packet.size) == (
                     bytes([start & 0xFF, 0, 0xAA, 0x2A]) * 400 * 5
                 )

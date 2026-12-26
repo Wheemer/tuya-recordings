@@ -263,8 +263,12 @@ class NativeRelayPlaybackSession:
         self._download_route: tuple[int, int] | None = None
         self._download_response_details: list[str] = []
         self._download_parser: NativeDownloadStreamParser | None = None
+        self._download_channel: KcpConversation | None = None
+        self._download_wire_records = 0
+        self._download_decrypt_failures = 0
         self._download_ready = asyncio.Event()
         self.download_audio_info: NativePlaybackCodecInfo | None = None
+        self.download_video_codec: str | None = None
         self._fragment_end = "not_received"
         self._sd_status_signaling_details = "not_used"
         self._sd_status_deadline: float | None = None
@@ -399,6 +403,8 @@ class NativeRelayPlaybackSession:
             f"download=(version={self.download_device_version}, route={self._download_route}, "
             f"ready={self._download_ready.is_set()}, complete={self._playback_complete.is_set()}, "
             f"receiver=({self._download_parser.diagnostics if self._download_parser else 'not_open'}), "
+            f"wire_records={self._download_wire_records}, decrypt_failures={self._download_decrypt_failures}, "
+            f"kcp=({self._download_channel.diagnostics if self._download_channel else 'not_open'}), "
             f"replies={self._download_response_details or 'none'}), "
             f"auxiliary_lan_offer_sent={self._auxiliary_lan_offer_sent}, "
             f"offer_retries={self._offer_retries}, "
@@ -1676,8 +1682,13 @@ class NativeRelayPlaybackSession:
         self._download_response_details.clear()
         self._download_ready = asyncio.Event()
         self.download_audio_info = None
+        self.download_video_codec = None
         self._download_parser = NativeDownloadStreamParser(stream_id >> 16)
-        self._session.conversation(3).set_message_handler(self._on_download_record)
+        self._download_wire_records = 0
+        self._download_decrypt_failures = 0
+        self._download_channel = self._session.conversation(3)
+        receive_key = self._receive_key()
+        self._download_channel.set_stream_handler(lambda record: self._on_download_record(record, receive_key))
         self._playback_started = True
         _LOGGER.debug(
             "Native SD download started: command=%s/%s task=%s start=%s end=%s "
@@ -1693,11 +1704,18 @@ class NativeRelayPlaybackSession:
             await self.stop()
             raise
 
-    def _on_download_record(self, record: bytes) -> None:
+    def _on_download_record(self, record: bytes, receive_key: bytes) -> None:
         if self._download_parser is None:
             return
+        self._download_wire_records += 1
         try:
-            frames = self._download_parser.feed(record)
+            plaintext = decrypt_record(receive_key, record)
+        except TuyaIpcP2pProtocolError as err:
+            self._download_decrypt_failures += 1
+            self._fail_transport(NativeRelayPlaybackError(f"Invalid SD download transport record: {err}"))
+            return
+        try:
+            frames = self._download_parser.feed(plaintext)
         except ValueError as err:
             self._fail_transport(NativeRelayPlaybackError(f"Invalid SD download framing: {err}"))
             return
@@ -1753,6 +1771,7 @@ class NativeRelayPlaybackSession:
             if self._session is not None:
                 self._session.conversation(3).set_message_handler(None)
             self._download_parser = None
+            self._download_channel = None
             self._download_route = None
             self._playback_started = False
             self._stream_id = None
@@ -2132,6 +2151,9 @@ class NativeRelayPlaybackSession:
                 if audio_format is not None and all(value <= 0xFFFF for value in audio_format):
                     raw = struct.pack("<6H", *audio_format, 0, 0) + bytes(48)
                     self.download_audio_info = NativePlaybackCodecInfo(*audio_format, 0, 0, raw)
+                    # AVCodecType2DecoderType maps native 18/20 to AVC/HEVC.
+                    video_codec = struct.unpack_from("<I", command.payload, 4)[0]
+                    self.download_video_codec = {18: "h264", 20: "hevc"}.get(video_codec)
                     self._download_ready.set()
                 if (
                     self._download_route == (100, 16)
