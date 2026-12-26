@@ -54,13 +54,23 @@ def test_preserves_native_g711u_without_transcoding():
     assert converted.info["channels"] == 2
 
 
-def test_preserves_native_pcm_s16le_without_transcoding():
+@pytest.mark.parametrize("codec", [129, 0xFFFE])
+def test_preserves_native_pcm_s16le_without_transcoding(codec):
     converted = playback_stream_frame(
-        stream_frame(b"\x00\x00\x00\x01", frame_type=3, codec=0xFFFE)
+        stream_frame(b"\x00\x00\x00\x01", frame_type=3, codec=codec)
     )
     assert converted.info["codecId"] == 0xFFFE
     assert converted.info["sampleRate"] == 48000
     assert converted.info["channels"] == 2
+
+
+def test_rejects_native_pcm_with_unsupported_sample_width():
+    from dataclasses import replace
+
+    frame = stream_frame(b"pcm", frame_type=3, codec=129)
+    frame = replace(frame, codec_info=replace(frame.codec_info, bit_width_index=0))
+    with pytest.raises(NativeRelayMediaError, match="16-bit"):
+        playback_stream_frame(frame)
 
 
 def test_rejects_unknown_audio_that_would_require_transcoding():

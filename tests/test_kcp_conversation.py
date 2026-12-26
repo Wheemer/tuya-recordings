@@ -45,6 +45,22 @@ def test_buffers_messages_until_handler_is_installed() -> None:
     assert delivered == [b"first", b"second", b"third"]
 
 
+@pytest.mark.parametrize("fragment", [0, 1, 7, 255])
+def test_native_download_stream_delivers_ordered_segments_not_message_countdowns(fragment):
+    delivered = []
+    conversation = KcpConversation(3, lambda _: None)
+    conversation.set_stream_handler(delivered.append)
+    conversation.input(replace(_push(2, b"third"), conversation=3, fragment=fragment))
+    assert delivered == []
+    conversation.input(replace(_push(0, b"first"), conversation=3, fragment=fragment))
+    conversation.input(replace(_push(1, b"second"), conversation=3, fragment=fragment))
+    conversation.input(replace(_push(1, b"duplicate"), conversation=3, fragment=fragment))
+    assert delivered == [b"first", b"second", b"third"]
+    assert "next=3" in conversation.diagnostics
+    assert "buffered_segments=0" in conversation.diagnostics
+    assert "stream=True" in conversation.diagnostics
+
+
 def test_removing_handler_discards_buffered_messages() -> None:
     delivered: list[bytes] = []
     conversation = KcpConversation(1, lambda _raw: None)

@@ -1659,6 +1659,10 @@ class NativeRelayRuntimeSession:
                     frame = replace(frame, codec_info=audio_codec_info)
                 elif require_completion and playback.download_audio_info is not None:
                     frame = replace(frame, codec_info=playback.download_audio_info)
+            elif require_completion and frame.video_codec is None:
+                video_codec = getattr(playback, "download_video_codec", None)
+                if video_codec is not None:
+                    frame = replace(frame, video_codec=video_codec)
             converted = self._convert_frame(frame, playback_secrets, recording_uuid,
                                             trace=not frame.is_audio and traced_video < 8,
                                             trace_device=self.config.dev_id)

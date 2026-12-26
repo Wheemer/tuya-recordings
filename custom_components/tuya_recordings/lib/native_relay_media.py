@@ -11,6 +11,7 @@ from .native_playback_stream import NativePlaybackStreamFrame
 
 NATIVE_CODEC_H264 = 1
 NATIVE_CODEC_AAC = 4
+NATIVE_CODEC_PCM = 129
 NATIVE_CODEC_G711U = 133
 NATIVE_CODEC_G711A = 132
 NATIVE_CODEC_PCM_S16LE = 0xFFFE
@@ -36,6 +37,10 @@ def playback_stream_frame(frame: NativePlaybackStreamFrame) -> NativePlaybackFra
         if codec_info is None:
             raise NativeRelayMediaError("Native audio packet has no codec information")
         codec_id = codec_info.codec
+        if codec_id == NATIVE_CODEC_PCM:
+            if codec_info.bit_width != 16:
+                raise NativeRelayMediaError("Native PCM audio requires 16-bit samples")
+            codec_id = NATIVE_CODEC_PCM_S16LE
         if codec_id not in {
             NATIVE_CODEC_AAC,
             NATIVE_CODEC_G711U,
