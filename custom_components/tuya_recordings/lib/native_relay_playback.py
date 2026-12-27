@@ -794,6 +794,7 @@ class NativeRelayPlaybackSession:
             token=token, device_id=self._stream_config.device_id, uid=self._uid,
             session_id=self.local_cid, key=self._offer.aes_key,
             transmit_direct=self._ice.send_segment, on_signal=self._on_command_signal,
+            on_transport_control=self._on_transport_control,
         )
         attach = getattr(self._session, "set_signaling_handler", None)
         if callable(attach):
@@ -2203,6 +2204,17 @@ class NativeRelayPlaybackSession:
         session = self._session
         if session is not None:
             session.input_segment(segment)
+
+    def _on_transport_control(self, segment) -> bool:
+        session = self._session
+        if session is None:
+            return False
+        try:
+            return session.input_transport_control(segment)
+        except Exception as error:
+            self._fail_transport(NativeRelayPlaybackError(
+                f"Native KCP transport control failed: {type(error).__name__}"))
+            return False
 
     def _send_control(self, payload: bytes) -> None:
         self._require_connected()

@@ -268,6 +268,17 @@ async def test_bad_json_record_does_not_drop_the_next_framed_answer():
         await c.async_close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["smart_life", "tuya_smart"])
+async def test_complete_sync_handshake_routes_tcp_window_probe_without_tcp_media(
+    tmp_path, monkeypatch, profile, decodable_media,
+):
+    await test_tcp_command_answer_then_catalog_uses_only_lan(
+        monkeypatch, profile, "answer", False, False, decodable_media,
+        download_probe=True, output_root=tmp_path,
+    )
+
+
 class Peer:
     """Actual encrypted TCP framing and KCP; no production media router."""
 
@@ -325,6 +336,7 @@ class Peer:
                     self.batched_frames += 1
                     return
             writer.write(media_frame(self.key, raw))
+        self.send_segment = send
         channels[COMMAND_CONVERSATION] = KcpConversation(COMMAND_CONVERSATION, send)
 
         def incoming(value):
@@ -426,7 +438,7 @@ class Peer:
     + [(mode, False, automatic) for mode in ("cooldown_ready", "cooldown_sd_silence", "cooldown_lan_after_wake") for automatic in (False, True)]
     + [("play_mode", True, False), ("checked_peer_udp", True, False), ("endpoint_race", True, False), ("late_tcp_answer", True, False), ("lan_connect_fallback", True, False), ("lossy_seek", True, False)]
     + [(mode, True, False) for mode in ("account_sd_report", "account_sd_silence", "account_wrong_device", "wake_resend", "paged_day", "legacy_lan_connect_fallback")])
-async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profile, mode, media, automatic, decodable_media, shared_commands=None, lan_key_reconnect=False):
+async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profile, mode, media, automatic, decodable_media, shared_commands=None, lan_key_reconnect=False, download_probe=False, output_root=None):
     paged_day = mode == "paged_day"
     if paged_day:
         mode = "answer"
@@ -496,6 +508,8 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
             config = replace(config, skill='{"localStorage":128}')
         if paged_day:
             config = replace(config, skill='{"localStorage":33554432}')
+        if download_probe:
+            config = replace(config, skill='{"localStorage":16843267}')
         config = replace(config, sd_low_power_wake=True, wake_direct=True,
                          sd_status_mqtt_dp="110", sd_status_mqtt_capable=True,
                          sd_status_lan_dp="")
@@ -629,6 +643,9 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                 sender.sendto(raw + hmac_sha1(receive_key, raw), udp_remote)
         lan_peer = KcpConversation(0, deliver)
         lan_media = {n: KcpConversation(n, deliver) for n in (1, 2)}
+        lan_download = KcpConversation(3, deliver) if download_probe else None
+        download_request = None
+        download_window_replies = []
         media_sequence = 0
         playback_requests = []
         bootstrap_commands = []
@@ -636,13 +653,22 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
         complete_sd_media = False
 
         def control(value):
-            nonlocal media_sequence
+            nonlocal media_sequence, download_request
             plain = decrypt_record(peer.key, value)
             if len(plain) < 20:
                 return
             magic, request, _, high, low, length = struct.unpack_from("<IIIHHI", plain)
             if magic == 0x12345678:
                 bootstrap_commands.append((high, low))
+            if download_probe and (high, low) == (100, 8):
+                download_request = request
+                payload = struct.pack("<11I", 0, 18, 25, 16, 16, 133, 0, 0, 0, 0, 1)
+                reply = struct.pack("<IIIHHI", magic, request, 1, high, low, len(payload)) + payload
+                lan_peer.send(encrypt_record(receive_key, reply))
+                # The camera does not transmit its reliable download until
+                # its window query, carried on TCP, gets a direct reply.
+                peer.send_segment(build_segment(3, 0x53, 0, 0, 0, 0, 0))
+                return
             if magic == 0x12345678 and high in (6, 7):
                 if high == 7:
                     playback_requests.append((request, low))
@@ -680,6 +706,10 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                     peer.handshake_gate.set()
                 if mode == "no_answer_udp_silent_control":
                     return
+                if download_probe:
+                    version = struct.pack("<I", 0x10002)
+                    notice = struct.pack("<IIIHHI", magic, 0, 1, 10, 0, len(version)) + version
+                    lan_peer.send(encrypt_record(receive_key, notice))
                 payload = struct.pack("<9I", 0, 2026, 11, 8, 1, 0, 100, 110, 0)
                 if paged_day:
                     assert plain[20:] == struct.pack("<64x5I", 0, 2026, 11, 8, 0)
@@ -706,6 +736,18 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                         lan_peer.input(segment)
                     elif segment.conversation in lan_media:
                         lan_media[segment.conversation].input(segment)
+                    elif download_probe and segment.conversation == 3:
+                        lan_download.input(segment)
+                        if segment.command == 0x54:
+                            assert download_request is not None and segment.window > 0
+                            download_window_replies.append(segment)
+                            for kind, payload in ((1, decodable_media[1]), (3, decodable_media[2])):
+                                frame = struct.pack("<HHIQIIII", kind, 0, len(payload), 100000, 0, 0,
+                                                    download_request, 0) + payload
+                                lan_download.send(encrypt_record(receive_key, frame))
+                            completed = struct.pack("<IIIHHI3I", 0x12345678, download_request,
+                                                    1, 100, 8, 12, 0, 1, 3)
+                            lan_peer.send(encrypt_record(receive_key, completed))
             def close(self): pass
 
         from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.signaling.moto_client import MotoClient
@@ -911,6 +953,38 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
                     assert session._command._channel.pending_count <= 1
                 else:
                     assert session._command._channel.pending_count == 0
+                if download_probe:
+                    from types import SimpleNamespace
+                    from custom_components.tuya_recordings import client as client_module
+                    from custom_components.tuya_recordings.lib.native_playback import NativePlaybackSessionRunner
+                    runtime = NativeRelayRuntimeSession(config, app_session=APP_SESSION, first_frame_timeout=1)
+                    loop = asyncio.get_running_loop()
+                    def start(request, event_handler):
+                        future = asyncio.run_coroutine_threadsafe(
+                            runtime._stream_connected(session, request, event_handler), loop)
+                        future.result(timeout=5)
+                    def receive(dev, setup, auth, start_time, end_time, output, **kwargs):
+                        return NativePlaybackSessionRunner(start).receive_clip(
+                            start_time, end_time, output, native_download=True,
+                            catalog_day=date(2026, 11, 8))
+                    client = client_module.TuyaRecordingsClient(
+                        {"media_sync_enabled": True}, media_storage_path=output_root,
+                        recordings_backend=SimpleNamespace(clip_playback_available=True, receive_clip=receive))
+                    monkeypatch.setattr(client, "_clip_playback_metadata", lambda *args: {})
+                    monkeypatch.setattr(client, "refresh_recent_recordings", lambda: {
+                        "cameras": [{"devId": config.dev_id, "clips": [{"start": 100, "end": 110}]}]})
+                    result = await asyncio.wait_for(asyncio.to_thread(client.sync_recordings), 10)
+                    assert result["downloaded"] == 1 and result["failed"] == 0
+                    output = client.clip_path(config.dev_id, 100, 110)
+                    with av.open(str(output)) as container:
+                        pictures = list(container.decode(video=0))
+                        assert len(pictures) == 1 and (pictures[0].width, pictures[0].height) == (16, 16)
+                    with av.open(str(output)) as container:
+                        assert sum(frame.samples for frame in container.decode(audio=0)) > 0
+                    assert download_window_replies and session._command._transport_controls == 1
+                    assert session._command._blocked_media_pushes == 3
+                    assert session._download_wire_records == 2
+                    assert peer.opened == 1 and not session._playback_started
                 if media:
                     if mode == "answer" and not lan_key_reconnect:
                         assert session._moto.low_power_wake_confirmed
@@ -1100,6 +1174,8 @@ async def test_tcp_command_answer_then_catalog_uses_only_lan(monkeypatch, profil
             await lan_peer.async_close()
             for channel in lan_media.values():
                 await channel.async_close()
+            if lan_download is not None:
+                await lan_download.async_close()
             if udp_transport is not None:
                 udp_transport.close()
             if udp_alternate is not None:

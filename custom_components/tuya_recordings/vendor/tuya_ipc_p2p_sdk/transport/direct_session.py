@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from ..const import LOGGER
 from ..exceptions import TuyaIpcP2pSessionError
 from .kcp_conversation import KcpConversation
-from .kcp_segment import KcpSegment, parse_segments
+from .kcp_segment import CMD_ACK, CMD_WINDOW_ASK, CMD_WINDOW_TELL, KcpSegment, parse_segments
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -31,6 +31,7 @@ class DirectSession:
         self._unclassified_segments = 0
         self._malformed_datagrams = 0
         self._closed = False
+        self._transport_controls = 0
         self._signaling_handler = None
         self._video_ready: asyncio.Future[KcpConversation] = (
             asyncio.get_event_loop().create_future()
@@ -60,6 +61,16 @@ class DirectSession:
     def set_signaling_handler(self, handler: Callable[[KcpSegment], None] | None) -> None:
         """Route the native bootstrap channel separately from LAN media."""
         self._signaling_handler = handler
+
+    def input_transport_control(self, segment: KcpSegment) -> bool:
+        """Share authenticated KCP flow control, never TCP media or new channels."""
+        channel = self._conversations.get(segment.conversation)
+        if (self._closed or channel is None or not channel.has_receive_handler or segment.data
+                or segment.command not in {CMD_ACK, CMD_WINDOW_ASK, CMD_WINDOW_TELL}):
+            return False
+        channel.input(segment)
+        self._transport_controls += 1
+        return True
 
     def input_segment(self, raw: bytes) -> None:
         """Route one authenticated KCP datagram received directly from the camera."""
@@ -107,7 +118,8 @@ class DirectSession:
             for (conversation, command), count in sorted(self._segment_counts.items())
         ) or "none"
         return (f"routed={routed}, malformed_datagrams={self._malformed_datagrams}, "
-                f"unclassified_segments={self._unclassified_segments}")
+                f"unclassified_segments={self._unclassified_segments}, "
+                f"shared_transport_controls={self._transport_controls}")
 
     async def async_close(self) -> None:
         """Close every conversation without touching any cloud relay."""
