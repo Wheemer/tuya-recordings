@@ -174,34 +174,123 @@ class NotificationSourceEntity:
 
 
 def watch_camera_notification_sources(hass, entry, add_source):
-    """Discover late-loaded official sources without duplicating account entities."""
+    """Share one indexed discovery listener across platforms and accounts."""
+    if not hasattr(hass, "data"):
+        hass.data = {}
+    data = hass.data.setdefault(DOMAIN, {})
+    key = "_notification_source_discovery"
+    discovery = data.get(key)
+    if discovery is None:
+        discovery = data[key] = _NotificationSourceDiscovery(hass)
     seen = {}
 
     @callback
-    def discover(event=None):
-        if event is not None and getattr(event, "event_type", None) == EVENT_STATE_CHANGED:
-            if not str(event.data.get("entity_id", "")).startswith("event."):
-                return
+    def discover(entity_id, dev_id):
         inventory = entry.data.get("device_inventory")
-        for entity_id in tuya_camera_event_entities(hass):
-            dev_id = tuya_notification_source(hass, entity_id)
-            if not dev_id or (isinstance(inventory, dict) and dev_id not in inventory):
-                continue
-            identity = dev_id or entity_id
-            if identity in seen:
-                previous, entities = seen[identity]
-                if previous != entity_id:
-                    for entity in entities:
-                        entity.async_rebind_notification_source(entity_id)
-                    seen[identity] = (entity_id, entities)
-                continue
-            entities = add_source(entity_id, camera_name_from_event_state(hass.states.get(entity_id), entity_id), dev_id)
-            seen[identity] = (entity_id, tuple(entities or ()))
+        if not dev_id or (isinstance(inventory, dict) and dev_id not in inventory):
+            return
+        if dev_id in seen:
+            previous, entities = seen[dev_id]
+            if previous != entity_id:
+                for entity in entities:
+                    entity.async_rebind_notification_source(entity_id)
+                seen[dev_id] = (entity_id, entities)
+            return
+        entities = add_source(entity_id, camera_name_from_event_state(hass.states.get(entity_id), entity_id), dev_id)
+        seen[dev_id] = (entity_id, tuple(entities or ()))
 
-    discover()
-    if hasattr(hass, "bus") and hasattr(entry, "async_on_unload"):
-        entry.async_on_unload(hass.bus.async_listen("entity_registry_updated", discover))
-        entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, discover))
+    discovery.subscribers.append(discover)
+    for entity_id, dev_id in discovery.sources.items():
+        discover(entity_id, dev_id)
+
+    @callback
+    def unsubscribe():
+        if discover not in discovery.subscribers:
+            return
+        discovery.subscribers.remove(discover)
+        if not discovery.subscribers:
+            for remove in discovery.listeners:
+                remove()
+            if data.get(key) is discovery:
+                data.pop(key, None)
+
+    if hasattr(entry, "async_on_unload"):
+        entry.async_on_unload(unsubscribe)
+
+
+class _NotificationSourceDiscovery:
+    """Index official sources once; resolve only the changed public entity."""
+
+    def __init__(self, hass):
+        self.hass = hass
+        self.sources = {}
+        self.subscribers = []
+        self.listeners = []
+        self._scan()
+        if hasattr(hass, "bus"):
+            self.listeners = [
+                hass.bus.async_listen(EVENT_STATE_CHANGED, self._state_changed),
+                hass.bus.async_listen("entity_registry_updated", self._registry_changed),
+                hass.bus.async_listen("device_registry_updated", self._device_changed),
+            ]
+
+    def _scan(self):
+        self.sources = {entity_id: dev_id for entity_id in tuya_camera_event_entities(self.hass)
+                        if (dev_id := tuya_notification_source(self.hass, entity_id))}
+        for entity_id, dev_id in self.sources.items():
+            self._notify(entity_id, dev_id)
+
+    def _notify(self, entity_id, dev_id):
+        for subscriber in tuple(self.subscribers):
+            subscriber(entity_id, dev_id)
+
+    def _refresh(self, entity_id):
+        state = self.hass.states.get(entity_id)
+        entity = er.async_get(self.hass).async_get(entity_id)
+        if (state is not None and entity is not None and entity.platform == TUYA_DOMAIN
+                and (entity_id.endswith(EVENT_ENTITY_SUFFIX)
+                     or entity.unique_id.endswith(EVENT_ENTITY_SUFFIX)
+                     or any(isinstance(value, str) and value.startswith("ipc_")
+                            for value in state.attributes.get("event_types", []))
+                     or notification_event_code(state.state, state.attributes) is not None)
+                and (dev_id := tuya_notification_source(self.hass, entity_id))):
+            self.sources[entity_id] = dev_id
+            self._notify(entity_id, dev_id)
+        else:
+            self.sources.pop(entity_id, None)
+
+    @callback
+    def _state_changed(self, event):
+        entity_id = str(event.data.get("entity_id", ""))
+        if not entity_id.startswith("event."):
+            return
+        # Existing sources already have direct entity listeners. Only a newly
+        # recognizable source needs discovery, never derived event updates.
+        if entity_id not in self.sources:
+            self._refresh(entity_id)
+
+    @callback
+    def _registry_changed(self, event=None):
+        if event is None:
+            self._scan()
+            return
+        entity_id = str(event.data.get("entity_id", ""))
+        changes = event.data.get("changes") or {}
+        old_id = changes.get("entity_id")
+        if old_id:
+            self.sources.pop(old_id, None)
+        if entity_id.startswith("event."):
+            self._refresh(entity_id)
+
+    @callback
+    def _device_changed(self, event):
+        device_id = event.data.get("device_id")
+        if not device_id:
+            return
+        registry = er.async_get(self.hass)
+        for entity in er.async_entries_for_device(registry, device_id):
+            if entity.platform == TUYA_DOMAIN and entity.entity_id.startswith("event."):
+                self._refresh(entity.entity_id)
 
 
 def safe_unique_fragment(value: str) -> str:

@@ -22,6 +22,18 @@ NATIVE_PLAYBACK_EVENT_VERSION = 1
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
+class NativeBinaryPlaybackEvent(dict):
+    """Opt-in in-process envelope, not a JSON boundary."""
+
+
+def _check_base64_length(value: str) -> None:
+    if len(value) > 4 * ((MAX_FRAME_BYTES + 2) // 3):
+        raise ValueError("base64 frame is too large")
+    padding = 2 if value.endswith("==") else 1 if value.endswith("=") else 0
+    if len(value) // 4 * 3 - padding > MAX_FRAME_BYTES:
+        raise ValueError("base64 frame is too large")
+
+
 class NativePlaybackFrameType(str, Enum):
     VIDEO_YUV = "video-yuv"
     AUDIO_PCM = "audio-pcm"
@@ -207,8 +219,10 @@ def validate_playback_frame_event(event: dict[str, Any], *, protocol: int) -> di
     encoded = payload.get("payloadBase64") or ""
     if not isinstance(encoded, str):
         raise ValueError("playback frame payloadBase64 must be a string")
+    _check_base64_length(encoded)
     try:
-        frame_payload = base64.b64decode(encoded, validate=True)
+        frame_payload = (payload["payloadBytes"] if isinstance(event, NativeBinaryPlaybackEvent)
+                         else base64.b64decode(encoded, validate=True))
     except (binascii.Error, ValueError) as err:
         raise ValueError("playback frame payloadBase64 is invalid") from err
     NativePlaybackFrame(frame_type, frame_payload, info).validate()
@@ -235,6 +249,8 @@ def validate_playback_frame_event(event: dict[str, Any], *, protocol: int) -> di
             sample_rate=_optional_int_info(info, "sampleRate"),
             channels=_optional_int_info(info, "channels"),
         ).validate()
+    if isinstance(event, NativeBinaryPlaybackEvent):
+        return event
     return {
         "protocol": protocol,
         "event": "playbackFrame",
@@ -314,6 +330,12 @@ class NativePlaybackEventSink(NativePlaybackFrameSink):
         self.protocol = protocol
 
     def frame(self, frame: NativePlaybackFrame) -> Any:
+        if getattr(getattr(self.emit, "__self__", None), "accepts_binary_frames", False):
+            frame.validate()
+            event = NativeBinaryPlaybackEvent(protocol=self.protocol, event="playbackFrame",
+                payload={"type": frame.frame_type.value, "payloadBytes": frame.payload,
+                         "info": frame.info or {}})
+            return self.emit(validate_playback_frame_event(event, protocol=self.protocol))
         event = playback_frame_event(frame, protocol=self.protocol)
         return self.emit(validate_playback_frame_event(event, protocol=self.protocol))
 
@@ -357,6 +379,7 @@ def _base64_info(info: dict[str, Any], key: str, *, default: bytes) -> bytes:
         return default
     if not isinstance(value, str):
         raise ValueError(f"{key} must be a string")
+    _check_base64_length(value)
     try:
         return base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as err:

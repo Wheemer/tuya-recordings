@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import queue
 import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from functools import lru_cache
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -82,6 +84,7 @@ from .lib.native_relay_playback import NativeSdStatusTimeout
 from .lib.native_session import NativePlaybackRequest
 from .lib.native_setup import build_recordings_backend
 from .lib.storage import write_catalog
+from .lib.ffmpeg import ValidatedNativeOutput
 from .lib.local_media import LocalMediaState, local_clip_key
 from .lib.native_gateway import (
     CAMERA_NAME_HINTS,
@@ -210,6 +213,7 @@ class TuyaRecordingsClient:
         self._media_failures: dict[tuple[str, int, int], float] = {}
         self._media_sync_status = MediaSyncStatus()
         self._local_state = None
+        self._local_state_configured_root: Path | None = None
         self._local_state_guard = threading.RLock()
         self._local_playback_leases = {}
         self._backend = recordings_backend or self._build_backend(entry_data)
@@ -508,17 +512,21 @@ class TuyaRecordingsClient:
                 return camera.get("bridgeStatus", {}).get("status", "")
         return ""
 
-    def _set_camera_catalog_status(self, dev_id: str, status: str) -> None:
+    def _set_camera_catalog_status(self, dev_id: str, status: str, *, persist: bool = True) -> None:
         """Update status under the caller's refresh lock without replacing recordings."""
         index = self._camera_index_cache
         if index is None:
             return
         for camera in index.get("cameras", []):
             if camera.get("devId") == dev_id:
+                previous = camera.get("bridgeStatus", {})
+                if previous.get("status") == status and not previous.get("error"):
+                    break
                 camera["bridgeStatus"] = {
-                    **camera.get("bridgeStatus", {}), "status": status, "error": "",
+                    **previous, "status": status, "error": "",
                 }
-                self._store_cache(index, CACHE_TTL)
+                if persist:
+                    self._store_cache(index, CACHE_TTL)
                 break
 
     @contextmanager
@@ -538,7 +546,7 @@ class TuyaRecordingsClient:
         else:
             self._browse_camera_failures.pop(dev_id, None)
             if self.camera_catalog_status(dev_id):
-                self._set_camera_catalog_status(dev_id, "ready")
+                self._set_camera_catalog_status(dev_id, "ready", persist=False)
 
     def browse_recording_month(self, dev_id: str, month: date) -> dict[str, Any]:
         """Read one APK month bitmap, never scan every day to paint a calendar."""
@@ -661,13 +669,16 @@ class TuyaRecordingsClient:
             self._refresh_lock.release()
 
     def _local_policy(self) -> LocalMediaState:
-        root = Path(self.media_storage_path).resolve()
+        configured = Path(self.media_storage_path)
         with self._local_state_guard:
-            if self._local_state is None or self._local_state.root != root:
+            root = configured.resolve()
+            if (self._local_state is None or self._local_state_configured_root != configured
+                    or self._local_state.root != root):
                 digest = hashlib.sha256(str(root).encode()).hexdigest()[:12]
                 state_path = (self._cache_path.with_name(f"{self._cache_path.stem}.local-{digest}.json")
                               if self._cache_path else root / ".local_media.json")
                 self._local_state = LocalMediaState(root, state_path)
+                self._local_state_configured_root = configured
             return self._local_state
 
     def _owned_local_devices(self):
@@ -707,7 +718,11 @@ class TuyaRecordingsClient:
             now = time.monotonic()
             self._local_playback_leases = {key: until for key, until in self._local_playback_leases.items() if until > now}
             cutoff = time.time() - self.media_retention_hours * 3600 if self.media_retention_hours > 0 else None
-            result = self._local_policy().maintain(cutoff, self._owned_local_devices(), self._local_playback_leases, LOGGER)
+            policy = self._local_policy()
+            result = policy.maintain(cutoff, self._owned_local_devices(), self._local_playback_leases, LOGGER)
+            if not result.get("storage_unavailable") and policy.storage_stats is not None:
+                self._panel_storage_stats = (
+                    policy.root, datetime.now(timezone.utc).isoformat(), dict(policy.storage_stats))
             if result.get("deleted_videos") or result.get("deleted_thumbnails"):
                 LOGGER.info("Local recording retention removed videos=%s thumbnails=%s; protected=%s",
                             result["deleted_videos"], result["deleted_thumbnails"], result.get("retention_deferred", 0))
@@ -1164,7 +1179,8 @@ class TuyaRecordingsClient:
                     self._store_cache(index, CACHE_TTL)
                 if active.is_set():
                     raise CameraWorkCancelled("Recording catalog pass cancelled")
-                self._store_cache(index, CACHE_TTL)
+                if self._camera_index_cache is not index:
+                    self._store_cache(index, CACHE_TTL)
                 return index
         finally:
             self._refresh_lock.release()
@@ -1328,7 +1344,7 @@ class TuyaRecordingsClient:
             if cancellation.is_set():
                 raise CameraWorkCancelled("Recording download cancelled")
             with camera_work_scope(cancellation):
-                self._recordings_backend.receive_clip(
+                validated_output = self._recordings_backend.receive_clip(
                     dev_id,
                     {},
                     {},
@@ -1344,7 +1360,10 @@ class TuyaRecordingsClient:
             if not storage_budget.can_fit(temp_output_path.stat().st_size):
                 storage_budget.exhausted = True
                 raise CameraWorkBusy("Recording finalization deferred: insufficient free storage")
-            _finalize_mp4_for_browser(temp_output_path, output_path, require_audio=False, ffmpeg_binary=self._ffmpeg_binary)
+            finalization = {"validated_output": validated_output} if isinstance(validated_output, ValidatedNativeOutput) else {}
+            with camera_work_scope(cancellation):
+                _finalize_mp4_for_browser(temp_output_path, output_path, require_audio=False,
+                                         ffmpeg_binary=self._ffmpeg_binary, **finalization)
             temp_output_path.unlink(missing_ok=True)
         except (CameraWorkCancelled, CameraWorkBusy, TuyaRecordingsAuthError):
             self._cleanup_failed_download(temp_output_path, output_path)
@@ -1589,8 +1608,8 @@ class TuyaRecordingsClient:
                 key = (dev, start, end)
                 if (start <= 0 or end <= start or key in completed
                         or (cutoff is not None and end < cutoff)
-                        or self._local_policy().is_deleted(local_clip_key(dev, start, end))
-                        or _mp4_ready(self.clip_path(dev, start, end))):
+                        or _mp4_ready(self.clip_path(dev, start, end))
+                        or self._local_policy().is_deleted(local_clip_key(dev, start, end))):
                     continue
                 failed_at = self._media_failures.get(key)
                 delays.append(max(30.0, camera_delay, end + MEDIA_SYNC_MIN_CLIP_AGE - now,
@@ -1704,9 +1723,6 @@ class TuyaRecordingsClient:
                 current_device = dev_id
                 start, end = int(clip["start"]), int(clip["end"])
                 key = (dev_id, start, end)
-                if self._local_policy().is_deleted(local_clip_key(dev_id, start, end)):
-                    result["skipped"] += 1
-                    continue
                 if dev_id in failed_cameras:
                     result["skipped"] += 1
                     continue
@@ -1724,6 +1740,9 @@ class TuyaRecordingsClient:
                         LOGGER.warning("Could not render cached recording thumbnail for %s %s-%s: %s",
                                        dev_id, start, end, exc)
                     failures_changed |= self._media_failures.pop(key, None) is not None
+                    result["skipped"] += 1
+                    continue
+                if self._local_policy().is_deleted(local_clip_key(dev_id, start, end)):
                     result["skipped"] += 1
                     continue
                 if dev_id in busy_cameras:
@@ -2124,8 +2143,6 @@ class TuyaRecordingsClient:
             # Failure/busy responses must not renew the catalog's freshness.
             expiry = self._camera_index_cache_until
             stale["cacheExpiresAt"] = expiry.isoformat()
-            self._store_cache_locked(stale, expiry - datetime.now(timezone.utc))
-            self._camera_index_cache_until = expiry
             return stale
 
     @property
@@ -2148,20 +2165,20 @@ class TuyaRecordingsClient:
         """Refresh account inventory/rotated keys only on explicit user refresh."""
         self._raise_if_cloud_paused()
         cancellation = self.background_work_cancellation()
-        with self._refresh_lock, CAMERA_COMMANDS.slot(cancellation):
+        with self._refresh_lock, CAMERA_COMMANDS.slot(cancellation) as queued_cancel:
             session = entry_data[CONF_NATIVE_APP_SESSION]
             gateway = NativeAppGatewayClient(region=self.region,
                 app_profile_id=entry_data.get(CONF_APP_PROFILE, "smart_life"),
                 device_fingerprint=session["device_fingerprint"])
             try:
                 keys, protocols, devices = gateway.device_connection_inventory_data(
-                    session, refresh_protocols=True,
+                    session, refresh_protocols=True, cancel_event=queued_cancel,
                 )
             except NativeGatewayAuthError as err:
                 raise RecordingBackendAuthError("Camera account authorization expired") from err
             finally:
                 gateway.session.close()
-            if cancellation.is_set():
+            if queued_cancel.is_set() or self._closed:
                 raise CameraWorkCancelled("Inventory refresh cancelled")
             updates = {CONF_DEVICE_LOCAL_KEYS: keys, CONF_DEVICE_PROTOCOL_VERSIONS: protocols,
                        CONF_DEVICE_INVENTORY: camera_inventory_from_native_devices(devices),
@@ -2172,7 +2189,11 @@ class TuyaRecordingsClient:
             except BaseException:
                 replacement.close()
                 raise
-            self._backend = replacement
+            with self._lifecycle_lock:
+                if queued_cancel.is_set() or self._closed:
+                    replacement.close()
+                    raise CameraWorkCancelled("Inventory refresh cancelled")
+                self._backend = replacement
             self.set_camera_inventory(updates[CONF_DEVICE_INVENTORY])
             # Keep only fresh account evidence, never persisted offline locks.
             expiry = time.monotonic() + CACHE_TTL.total_seconds()
@@ -2303,15 +2324,33 @@ def _safe_segment(value: str) -> str:
 
 def _mp4_ready(path: Path) -> bool:
     try:
-        if not path.exists() or path.stat().st_size < 1024:
+        info = path.stat()
+        if info.st_size < 1024:
             return False
-        with path.open("rb") as file:
-            head = file.read(4096)
-            file.seek(max(path.stat().st_size - 1024 * 1024, 0))
-            tail = file.read()
+        return _mp4_ready_for_stat(path, _mp4_stat_key(info))
     except OSError:
         return False
-    return b"ftyp" in head and (b"moov" in head or b"moov" in tail)
+
+
+def _mp4_stat_key(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=4096)
+def _mp4_ready_for_stat(path: Path, signature: tuple[int, ...]) -> bool:
+    # Exceptions must reach the uncached wrapper so transient storage failures
+    # are retried even when the file's identity and timestamps stay unchanged.
+    with path.open("rb") as file:
+        if _mp4_stat_key(os.fstat(file.fileno())) != signature:
+            raise OSError("Recording changed before readiness validation")
+        head = file.read(4096)
+        ready = b"ftyp" in head and b"moov" in head
+        if not ready and b"ftyp" in head:
+            file.seek(max(signature[2] - 1024 * 1024, 0))
+            ready = b"moov" in file.read()
+        if _mp4_stat_key(os.fstat(file.fileno())) != signature:
+            raise OSError("Recording changed during readiness validation")
+        return ready
 
 
 def _mp4_cached(path: Path) -> bool:

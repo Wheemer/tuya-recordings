@@ -97,8 +97,9 @@ class TuyaRecordingsMediaSource(MediaSource):
                 raise Unresolvable(f"Unknown camera: {dev_id}")
             if client is None:
                 raise Unresolvable(f"{NAME} is not configured.")
-            visible_clips = await self.hass.async_add_executor_job(self._visible_clips, client, camera)
-            clips = [clip for clip in visible_clips if clip.get("date") == clip_date]
+            candidates = {**camera, "clips": [clip for clip in camera.get("clips", [])
+                                               if clip.get("date") == clip_date]}
+            clips = await self.hass.async_add_executor_job(self._visible_clips, client, candidates)
             thumbnails = await self.hass.async_add_executor_job(self._cached_thumbnails, client, dev_id, clips)
             use_12h = await self._async_use_12h_time()
             clips.sort(
@@ -132,7 +133,11 @@ class TuyaRecordingsMediaSource(MediaSource):
             camera = self._find_camera(cameras, dev_id)
             if client is None or camera is None:
                 raise Unresolvable("Unknown Tuya recording camera")
-            visible = await self.hass.async_add_executor_job(self._visible_clips, client, camera)
+            candidates = {**camera, "clips": [clip for clip in camera.get("clips", [])
+                if int(clip.get("start") or 0) == start_int
+                and int(clip.get("end") or 0) == end_int
+                and (not clip_date or clip.get("date") == clip_date)]}
+            visible = await self.hass.async_add_executor_job(self._visible_clips, client, candidates)
             clip = next((clip for clip in visible if int(clip["start"]) == start_int
                          and int(clip["end"]) == end_int), None)
             if clip is None:
@@ -261,10 +266,12 @@ class TuyaRecordingsMediaSource(MediaSource):
         return self._require_cached_clip_playback_url(client, dev_id, start, end)
 
     def _visible_clips(self, client: Any, camera: dict[str, Any]) -> list[dict[str, Any]]:
-        visible: list[dict[str, Any]] = []
+        return list(self._iter_visible_clips(client, camera))
+
+    def _iter_visible_clips(self, client: Any, camera: dict[str, Any]):
         dev_id = str(camera.get("devId") or "")
         if not dev_id:
-            return visible
+            return
         for clip in camera.get("clips", []):
             start = int(clip.get("start") or 0)
             end = int(clip.get("end") or 0)
@@ -273,11 +280,10 @@ class TuyaRecordingsMediaSource(MediaSource):
             clip_cached = self._clip_ready(client, dev_id, start, end, client.clip_path(dev_id, start, end))
             if not clip_cached:
                 continue
-            visible.append(clip)
-        return visible
+            yield clip
 
     def _camera_has_visible_clips(self, client: Any, camera: dict[str, Any]) -> bool:
-        return bool(self._visible_clips(client, camera))
+        return next(self._iter_visible_clips(client, camera), None) is not None
 
     @staticmethod
     def _path_ready(path: Path) -> bool:

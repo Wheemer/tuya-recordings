@@ -438,8 +438,14 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
     let mediaEpoch = 0;
     let frameConfirmationEpoch = -1;
     let frameConfirmationTimer = null;
+    let frameConfirmationCallback = null;
+    const cancelFrameConfirmation = () => {
+      if (frameConfirmationCallback !== null) video.cancelVideoFrameCallback?.(frameConfirmationCallback);
+      frameConfirmationCallback = null;
+    };
     let frameConfirmationTimerEpoch = -1;
     signal.addEventListener('abort', () => {
+      cancelFrameConfirmation();
       if (frameConfirmationTimer !== null) {
         clearTimeout(frameConfirmationTimer);
         frameConfirmationTimer = null;
@@ -451,6 +457,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       clearScheduledAudio();
     };
     const createMediaPipeline = async (mime) => {
+      cancelFrameConfirmation();
       if (frameConfirmationTimer !== null) clearTimeout(frameConfirmationTimer);
       frameConfirmationTimer = null;
       frameConfirmationTimerEpoch = -1;
@@ -462,20 +469,29 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       // the MediaSource gives a timeline seek a clean video epoch while the
       // camera WebSocket remains the one active transport.
       streamObjectUrl = nextUrl;
-      video.src = nextUrl;
-      video.load();
-      await once(nextMediaSource, 'sourceopen', signal);
-      if (disposed || request !== revision) {
-        URL.revokeObjectURL(nextUrl);
-        if (streamObjectUrl === nextUrl) streamObjectUrl = '';
-        return false;
+      try {
+        video.src = nextUrl;
+        video.load();
+        await once(nextMediaSource, 'sourceopen', signal);
+        if (disposed || request !== revision) {
+          URL.revokeObjectURL(nextUrl);
+          if (streamObjectUrl === nextUrl) streamObjectUrl = '';
+          return false;
+        }
+        const nextSourceBuffer = nextMediaSource.addSourceBuffer(mime);
+        nextSourceBuffer.mode = 'sequence';
+        mediaSource = nextMediaSource;
+        sourceBuffer = nextSourceBuffer;
+        return epoch;
+      } catch (error) {
+        if (streamObjectUrl === nextUrl) {
+          streamObjectUrl = '';
+          URL.revokeObjectURL(nextUrl);
+        }
+        throw error;
+      } finally {
+        if (previousUrl) URL.revokeObjectURL(previousUrl);
       }
-      const nextSourceBuffer = nextMediaSource.addSourceBuffer(mime);
-      nextSourceBuffer.mode = 'sequence';
-      mediaSource = nextMediaSource;
-      sourceBuffer = nextSourceBuffer;
-      if (previousUrl) URL.revokeObjectURL(previousUrl);
-      return epoch;
     };
     const reader = response.body.getReader();
     let bytes = new Uint8Array();
@@ -516,6 +532,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
       ) return;
       frameConfirmationEpoch = epoch;
       const finish = () => {
+        cancelFrameConfirmation();
         if (frameConfirmationEpoch === epoch) frameConfirmationEpoch = -1;
         if (frameConfirmationTimer !== null && frameConfirmationTimerEpoch === epoch) {
           clearTimeout(frameConfirmationTimer);
@@ -525,7 +542,7 @@ export function attachCameraPlayer(video, initialClip, signPath, options = {}) {
         confirmVideoPlayback(epoch);
       };
       if (typeof video.requestVideoFrameCallback === 'function') {
-        video.requestVideoFrameCallback(finish);
+        frameConfirmationCallback = video.requestVideoFrameCallback(finish);
         // Keep older Chromium/WebView builds from withholding audio forever
         // if they expose the API but never invoke its callback for MSE.
         frameConfirmationTimer = setTimeout(finish, 750);

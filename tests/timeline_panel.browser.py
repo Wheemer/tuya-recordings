@@ -6,6 +6,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -93,6 +94,7 @@ def main() -> None:
                   const empty = {...offline,dev_id:'empty',name:'Empty',online:true};
                   const data = {...live.data,cameras:[offline,empty,online]};
                   probe._hass = {...live._hass,callApi:async () => data};
+                  document.body.append(probe);
                   await probe.loadData();
                   const initial = probe.selectedCamera;
                   const ranges = probe.recordingRanges.length;
@@ -100,6 +102,8 @@ def main() -> None:
                   await probe.loadData();
                   const explicit = probe.selectedCamera;
                   probe.stopPlayback();
+                  probe.remove();
+                  sessionStorage.clear();
                   return {initial,ranges,explicit};
                 }"""
             )
@@ -715,10 +719,10 @@ def main() -> None:
         assert abs(cancellation_report["afterCancellationAndRender"] - cancellation_report["beforeCancellation"]) <= 1, cancellation_report
         assert "Recorded video" in report["text"]
         assert "Recorded video" in report["text"]
-        assert stale_report["calls"] == [
-            "tuya_recordings/panel?cache_only=1",
-            "tuya_recordings/panel?camera=fixture&date=2026-09-21",
-        ]
+        assert len(stale_report['calls']) == 2, stale_report
+        initial_query = parse_qs(urlsplit(stale_report['calls'][0]).query)
+        assert initial_query['cache_only'] == ['1'] and initial_query.get('date'), stale_report
+        assert parse_qs(urlsplit(stale_report['calls'][1]).query) == {'camera': ['fixture'], 'date': ['2026-09-21']}, stale_report
         assert stale_report["selectedDate"] == "2026-09-21"
         assert stale_report["emptyViewer"] is True
         assert stale_report["crossesMidnight"] is True

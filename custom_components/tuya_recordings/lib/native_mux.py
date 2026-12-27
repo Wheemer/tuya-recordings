@@ -16,8 +16,10 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
+from .commands import _WORK_CANCEL, CameraWorkCancelled
+from .ffmpeg import ValidatedNativeOutput, _native_output_evidence, validate_native_output
 from .native_frames import (
     NATIVE_PLAYBACK_EVENT_VERSION,
     NativePlaybackFrameType,
@@ -122,6 +124,9 @@ class NativePlaybackMuxer:
     """Collect raw APK media callback packets and remux them without transcoding."""
 
     output_path: Path
+    accepts_binary_frames: ClassVar[bool] = True
+    _packet_handle: Any = field(default=None, init=False, repr=False)
+    validated_output: ValidatedNativeOutput | None = field(default=None, init=False)
     require_audio: bool = True
     protocol: int = NATIVE_PLAYBACK_EVENT_VERSION
     _clock: NativePresentationClock = field(default_factory=NativePresentationClock, init=False, repr=False)
@@ -212,6 +217,8 @@ class NativePlaybackMuxer:
         raise NativeMuxError(f"Unsupported native playback frame type: {frame_type.value}")
 
     def finish(self) -> None:
+        _check_mux_cancelled()
+        self._close_packet_handle()
         if self._video_bytes <= 0:
             raise NativeMuxError("Native playback emitted no video packets")
         if self.require_audio and self._audio_bytes <= 0:
@@ -225,13 +232,24 @@ class NativePlaybackMuxer:
                 self._temp_path, audio_codec=codec, sample_rate=rate, channels=channels,
                 origin=self._origin, video_codec=self._video_codec or "h264")
         except Exception as err:
+            if isinstance(err, CameraWorkCancelled):
+                raise
             raise NativeMuxError(f"Native packet remux failed: {err}") from err
+        _check_mux_cancelled()
+        evidence = validate_native_output(self._temp_path,
+                                          require_audio=self.require_audio or self._audio_bytes > 0)
+        _check_mux_cancelled()
+        if not evidence.matches(self._temp_path, require_audio=self.require_audio or self._audio_bytes > 0):
+            raise NativeMuxError("Native output changed before publication")
         self._temp_path.replace(self.output_path)
+        self.validated_output = _native_output_evidence(self.output_path, evidence.has_audio)
         if not self.output_path.exists() or self.output_path.stat().st_size <= 0:
             raise NativeMuxError("Native mux did not create a playable media file")
         self._cleanup_intermediates()
 
     def cleanup(self) -> None:
+        self._close_packet_handle()
+        self.validated_output = None
         self._pending_video_headers = b""
         for path in (self._video_path, self._audio_path, self._packet_path, self._temp_path, self.output_path):
             path.unlink(missing_ok=True)
@@ -250,7 +268,6 @@ class NativePlaybackMuxer:
             if picture is None:
                 return
             data = picture
-            _append_bytes(self._video_path, data)
             self._video_bytes += len(data)
             self._record_packet(1, data, {**info, "isKeyFrame": _hevc_random_access(data)})
             return
@@ -264,7 +281,6 @@ class NativePlaybackMuxer:
                               "buffer" if buffered else "picture_candidate", len(self._pending_video_headers), h264_packet_diagnostics(data))
                 self._header_trace_count += 1
             if buffered:
-                _append_bytes(self._video_path, data)
                 self._pending_video_headers += data
                 return
             nals = _h264_nals(self._pending_video_headers + data)
@@ -280,7 +296,6 @@ class NativePlaybackMuxer:
                                   self.output_path.name, len(data), keyframe, 7 in nal_types, 8 in nal_types)
                     self._waiting_for_keyframe_logged = True
                 return
-            _append_bytes(self._video_path, data)
             data = self._pending_video_headers + data
             self._pending_video_headers = b""
             self._video_bytes += len(data)
@@ -300,7 +315,6 @@ class NativePlaybackMuxer:
             if self._audio_format[0] and self._audio_format != audio_format:
                 raise NativeMuxError("Camera changed audio format during cached recording")
             self._audio_format = audio_format
-            _append_bytes(self._audio_path, data)
             self._audio_bytes += len(data)
             self._record_packet(2, data, info)
             return
@@ -321,7 +335,16 @@ class NativePlaybackMuxer:
             # Close the trace window even when the eighth callback was buffered.
             if self._header_trace_count == 8:
                 self._header_trace_count = 9
-        _append_bytes(self._packet_path, PACKET_HEADER.pack(kind, int(bool(info.get("isKeyFrame"))), timestamp, scale, len(data)) + data)
+        _check_mux_cancelled()
+        if self._packet_handle is None:
+            self._packet_handle = self._packet_path.open("ab")
+        self._packet_handle.write(PACKET_HEADER.pack(kind, int(bool(info.get("isKeyFrame"))), timestamp, scale, len(data)))
+        self._packet_handle.write(data)
+
+    def _close_packet_handle(self) -> None:
+        handle, self._packet_handle = self._packet_handle, None
+        if handle is not None:
+            handle.close()
 
     def _cleanup_intermediates(self) -> None:
         self._pending_video_headers = b""
@@ -332,6 +355,8 @@ class NativePlaybackMuxer:
 
 
 def _decode_payload(payload: dict[str, Any]) -> bytes:
+    if "payloadBytes" in payload:
+        return payload["payloadBytes"]
     try:
         return base64.b64decode(payload.get("payloadBase64") or "", validate=True)
     except (binascii.Error, ValueError) as err:
@@ -357,13 +382,6 @@ def _codec_name(info: dict[str, Any]) -> str:
     if codec == 0xFFFE:
         return "pcm_s16le"
     return ""
-
-
-def _append_bytes(path: Path, data: bytes) -> None:
-    if not data:
-        return
-    with path.open("ab") as handle:
-        handle.write(data)
 
 
 def _aac_with_adts(payload: bytes, info: dict[str, Any]) -> bytes:
@@ -426,6 +444,8 @@ _AAC_SAMPLE_RATES = [
 @dataclass(slots=True)
 class NativePlaybackFmp4StreamMuxer:
     """Remux APK playback packets to fragmented MP4 chunks without transcoding."""
+
+    accepts_binary_frames: ClassVar[bool] = True
 
     chunk_callback: Any
     require_audio: bool = True
@@ -660,6 +680,8 @@ class NativePlaybackFmp4StreamMuxer:
 @dataclass(slots=True)
 class NativePlaybackBrowserStreamMuxer:
     """Stream copied H264/AAC or browser-decodable PCM/G711 audio."""
+
+    accepts_binary_frames: ClassVar[bool] = True
 
     chunk_callback: Any
     process_module: Any = subprocess
@@ -1083,6 +1105,8 @@ class NativePlaybackBrowserStreamMuxer:
 class NativePlaybackInteractiveBrowserMuxer:
     """Restart only the browser media segment when the APK seeks."""
 
+    accepts_binary_frames: ClassVar[bool] = True
+
     chunk_callback: Any
     muxer_factory: Any = NativePlaybackBrowserStreamMuxer
     _muxer: NativePlaybackBrowserStreamMuxer | None = field(
@@ -1180,23 +1204,23 @@ def _h264_nals(payload: bytes) -> tuple[bytes, ...]:
     """Return Annex-B NAL units without assuming a fixed start-code width."""
     units: list[bytes] = []
     offset = 0
-    while offset < len(payload):
-        three = payload.find(b"\x00\x00\x01", offset)
-        four = payload.find(b"\x00\x00\x00\x01", offset)
-        if three < 0 and four < 0:
-            break
-        if four >= 0 and (three < 0 or four <= three):
-            start = four + 4
-        else:
-            start = three + 3
-        next_three = payload.find(b"\x00\x00\x01", start)
-        next_four = payload.find(b"\x00\x00\x00\x01", start)
-        candidates = [item for item in (next_three, next_four) if item >= 0]
-        end = min(candidates) if candidates else len(payload)
-        if start < end:
+    start = None
+    while (marker := payload.find(b"\x00\x00\x01", offset)) >= 0:
+        end = marker
+        if marker > 0 and payload[marker - 1] == 0:
+            end -= 1
+        if start is not None and start < end:
             units.append(payload[start:end])
-        offset = end
+        start = offset = marker + 3
+    if start is not None and start < len(payload):
+        units.append(payload[start:])
     return tuple(units)
+
+
+def _check_mux_cancelled() -> None:
+    cancellation = _WORK_CANCEL.get()
+    if cancellation is not None and cancellation.is_set():
+        raise CameraWorkCancelled("Native cached remux cancelled")
 
 
 def _hevc_type(nal: bytes) -> int:

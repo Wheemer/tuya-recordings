@@ -1,4 +1,7 @@
-import './vendor/videojs/videojs.js?v=10.9.0';
+const controlsUrl = new URL(import.meta.url);
+const revision = controlsUrl.pathname.match(/player-controls-([a-f0-9]+)\.js$/)?.[1]
+  || controlsUrl.searchParams.get('v') || '10.10.0';
+await import(`./vendor/videojs/videojs.js?v=${encodeURIComponent(revision)}`);
 
 // Video.js owns accessible controls; the native camera protocol retains seeks.
 export function createPlayerControls(video, { continuous, cached, duration, toggle, seek }) {
@@ -32,6 +35,8 @@ export function createPlayerControls(video, { continuous, cached, duration, togg
     .videojs-controls .spacer{flex:1}
     .videojs-controls [hidden]{display:none!important}
     @media(pointer:coarse){.videojs-controls [role=button]{width:44px;height:44px}}
+    .videojs-player{container-type:inline-size}
+    @media(pointer:coarse){@container(max-width:400px){.videojs-controls{flex-wrap:wrap}.videojs-controls media-volume-slider{width:calc(100% - 16px);margin:0 8px;height:44px;order:2}.videojs-controls .camera-time{font-variant-numeric:tabular-nums}.videojs-controls media-time-slider,.videojs-controls input[type=range]{min-width:0;width:0}}}
   </style><media-container><div class="videojs-surface"></div>
     <media-controls visibility="always" class="videojs-controls">
       <media-play-button title="Play / pause">${icon('play')}${icon('pause')}</media-play-button>

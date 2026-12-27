@@ -39,6 +39,8 @@ _CLIENT_RANDOM_LENGTH = 32
 _FRAME_HEADER_LENGTH = 4
 _HANDSHAKE_REQUEST = 0
 _HANDSHAKE_ACK = 2
+_WRITE_BUFFER_BYTES = 256 * 1024
+_WRITE_DRAIN_TIMEOUT_SECONDS = 2.0
 
 
 class RelayConnection:
@@ -71,6 +73,8 @@ class RelayConnection:
         self._close_handler: Callable[[Exception | None], None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._keepalive_task: asyncio.Task[None] | None = None
+        self._drain_task: asyncio.Task[None] | None = None
+        self._write_failure: TuyaIpcP2pConnectionError | None = None
         self._closed = False
         self._received_frames: dict[int, int] = {}
         self._received_segments = 0
@@ -170,6 +174,9 @@ class RelayConnection:
                     self._endpoint_attempts += 1
                     try:
                         self._reader, self._writer = await asyncio.open_connection(host, port)
+                        self._writer.transport.set_write_buffer_limits(
+                            high=_WRITE_BUFFER_BYTES // 2, low=_WRITE_BUFFER_BYTES // 4
+                        )
                     except OSError as error:
                         last_error = error
                         continue
@@ -215,6 +222,7 @@ class RelayConnection:
             )
         )
 
+        await self._async_flush_frame()
         response = parse_handshake_frame(key, await self._async_next_handshake_frame())
         authorization = optional_str(response, "authorization") or ""
         device_signature = authorization_field(authorization, "signature")
@@ -236,6 +244,7 @@ class RelayConnection:
                 ),
             )
         )
+        await self._async_flush_frame()
         final = await self._async_next_handshake_frame()
         complete = parse_handshake_frame(key, final)
         status = complete.get("statuscode")
@@ -282,10 +291,50 @@ class RelayConnection:
         return magic, payload
 
     def _write_frame(self, frame: bytes) -> None:
-        """Write one already-assembled frame."""
+        """Write ordered signaling with a hard pre-write buffer budget."""
+        if self._write_failure is not None:
+            raise self._write_failure
         if self._closed or self._writer is None:
             return
-        self._writer.write(frame)
+        if self._writer.transport.get_write_buffer_size() + len(frame) > _WRITE_BUFFER_BYTES:
+            self._fail_writer("write_buffer_exhausted")
+            raise self._write_failure
+        try:
+            self._writer.write(frame)
+        except (ConnectionError, OSError):
+            self._fail_writer("write_socket_error")
+            raise self._write_failure
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = asyncio.create_task(self._async_drain_writer())
+
+    async def _async_flush_frame(self) -> None:
+        if self._drain_task is not None:
+            await self._drain_task
+        if self._write_failure is not None:
+            raise self._write_failure
+
+    async def _async_drain_writer(self) -> None:
+        try:
+            async with asyncio.timeout(_WRITE_DRAIN_TIMEOUT_SECONDS):
+                await self._writer.drain()
+        except (TimeoutError, ConnectionError, OSError):
+            self._fail_writer("write_drain_failed")
+
+    def _fail_writer(self, reason: str) -> None:
+        if self._write_failure is not None:
+            return
+        self._failure = reason
+        self._phase = "failed"
+        self._write_failure = TuyaIpcP2pConnectionError(f"Signaling TCP output failed: {reason}")
+        if self._writer is not None:
+            # A terminal output failure cannot flush ordered commands safely.
+            # Abort also releases a stalled socket's retained write buffer.
+            self._writer.transport.abort()
+        current = asyncio.current_task()
+        for task in (self._reader_task, self._keepalive_task, self._drain_task):
+            if task is not None and task is not current:
+                task.cancel()
+        self._notify_closed(self._write_failure)
 
     def set_segment_handler(self, handler: Callable[[bytes], None] | None) -> None:
         """Install the callback that receives every inbound KCP segment."""
@@ -392,15 +441,16 @@ class RelayConnection:
         if self._closed:
             return
         self._closed = True
-        for task in (self._reader_task, self._keepalive_task):
+        for task in (self._reader_task, self._keepalive_task, self._drain_task):
             if task is not None:
                 task.cancel()
-        for task in (self._reader_task, self._keepalive_task):
+        for task in (self._reader_task, self._keepalive_task, self._drain_task):
             if task is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         self._reader_task = None
         self._keepalive_task = None
+        self._drain_task = None
         writer = self._writer
         self._writer = None
         if writer is not None:

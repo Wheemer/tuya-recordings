@@ -22,6 +22,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .native_auth import NativeAppSession
+from .commands import CameraWorkCancelled
 
 KNOWN_CAMERA_CATEGORIES = {"sp", "dghsxj"}
 KNOWN_CAMERA_CATEGORY_HINTS = ("camera", "ipc", "cam", "doorbell")
@@ -239,11 +240,11 @@ class NativeAppGatewayClient:
         return local_keys, protocol_versions
 
     def device_connection_inventory_data(
-        self, saved: Any, *, refresh_protocols: bool = False,
+        self, saved: Any, *, refresh_protocols: bool = False, cancel_event=None,
     ) -> tuple[dict[str, str], dict[str, str], list[dict[str, Any]]]:
         """Capture the APK-native account inventory at setup or reauthorization."""
         app_session = _saved_session(saved)
-        homes = self.call("tuya.m.location.list", "2.1", {}, app_session)
+        homes = self._inventory_call(cancel_event, "tuya.m.location.list", "2.1", {}, app_session)
         if not isinstance(homes, list):
             raise NativeGatewayProtocolError("Tuya mobile app home list was malformed")
         found: dict[str, str] = {}
@@ -260,7 +261,7 @@ class NativeAppGatewayClient:
             if gid in seen:
                 continue
             seen.add(gid)
-            devices = self.call(
+            devices = self._inventory_call(cancel_event,
                 "tuya.m.my.group.device.list", "1.0", {}, app_session, {"gid": str(gid)}
             )
             if not isinstance(devices, list):
@@ -317,7 +318,7 @@ class NativeAppGatewayClient:
                     if event_ids := _playback_event_ids(device):
                         if event_ids not in playback_event_maps:
                             try:
-                                definitions = self.call(
+                                definitions = self._inventory_call(cancel_event,
                                     "thing.m.playback.event.list", "1.0", {"eventIds": event_ids}, app_session, {},
                                 )
                             except NativeGatewayError:
@@ -329,7 +330,7 @@ class NativeAppGatewayClient:
                     if refresh_protocols:
                         camera_details.setdefault(dev_id, (gid, row))
         product_ids = {row["productId"] for row in inventory if row["productId"]}
-        references = self._product_wake_capabilities(product_ids, app_session)
+        references = self._product_wake_capabilities(product_ids, app_session, cancel_event)
         for row in inventory:
             if (wake := references.get(row["productId"])) is not None and (
                 wake != "none" or row.get("wakeCapability") in (None, "none")
@@ -348,7 +349,7 @@ class NativeAppGatewayClient:
             ]
             if unresolved:
                 home_products[gid] = self._enrich_camera_wake_from_home(
-                    gid, unresolved, app_session, protocol_versions,
+                    gid, unresolved, app_session, protocol_versions, cancel_event,
                 )
         schema_details: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for dev_id, (gid, row) in camera_details.items():
@@ -358,7 +359,7 @@ class NativeAppGatewayClient:
                 continue
             row["sdWakeDetailLookup"] = "requested"
             try:
-                detail = self.call(
+                detail = self._inventory_call(cancel_event,
                     "thing.m.device.get", "4.1", {"devId": dev_id}, app_session, {"gid": str(gid)}
                 )
             except NativeGatewayAuthError:
@@ -386,12 +387,24 @@ class NativeAppGatewayClient:
             if not _product_schema(product or {}):
                 schema_details.append((row, detail))
         if schema_details:
-            self._resolve_product_schemas(schema_details, app_session)
+            self._resolve_product_schemas(schema_details, app_session, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise CameraWorkCancelled("Inventory refresh cancelled")
         return found, protocol_versions, inventory
+
+    def _inventory_call(self, cancel_event, *args):
+        """Keep synchronous ownership until the active request has returned."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise CameraWorkCancelled("Inventory refresh cancelled")
+        try:
+            return self.call(*args)
+        finally:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CameraWorkCancelled("Inventory refresh cancelled")
 
     def _resolve_product_schemas(
         self, devices: list[tuple[dict[str, Any], dict[str, Any]]],
-        app_session: NativeAppSession,
+        app_session: NativeAppSession, cancel_event=None,
     ) -> None:
         """Load missing product schemas using the APK's versioned product lookup."""
         requests: dict[tuple[str, str | None], dict[str, str]] = {}
@@ -405,7 +418,7 @@ class NativeAppGatewayClient:
         for offset in range(0, len(keys), 20):
             batch = keys[offset:offset + 20]
             try:
-                products = self.call(
+                products = self._inventory_call(cancel_event,
                     "thing.m.device.ref.info.list", "6.1",
                     {"productIds": _dump_json([requests[key] for key in batch]).decode("utf-8"),
                      "zigbeeGroup": True},
@@ -436,11 +449,11 @@ class NativeAppGatewayClient:
 
     def _enrich_camera_wake_from_home(
         self, gid: int, rows: list[dict[str, Any]], app_session: NativeAppSession,
-        protocol_versions: dict[str, str],
+        protocol_versions: dict[str, str], cancel_event=None,
     ) -> dict[str, dict[str, Any]]:
         """Join the app's separately cached device, product and reference records."""
         try:
-            result = self.call(
+            result = self._inventory_call(cancel_event,
                 "m.life.app.smart.local.device.list", "1.1",
                 {"homeId": gid, "groupType": "homeGroup"}, app_session,
             )
@@ -491,12 +504,12 @@ class NativeAppGatewayClient:
         return products
 
     def _product_wake_capabilities(
-        self, product_ids: set[str], app_session: NativeAppSession,
+        self, product_ids: set[str], app_session: NativeAppSession, cancel_event=None,
     ) -> dict[str, str]:
         if not product_ids:
             return {}
         try:
-            references = self.call(
+            references = self._inventory_call(cancel_event,
                 "thing.m.device.product.ref.list", "1.0",
                 {"productIds": _dump_json(sorted(product_ids)).decode("utf-8")},
                 app_session,
