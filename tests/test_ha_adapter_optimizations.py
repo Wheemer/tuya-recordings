@@ -236,6 +236,8 @@ def test_inventory_optional_enrichment_honors_cancellation(monkeypatch, method, 
 
 @pytest.mark.parametrize("cancel_service", [False, True])
 def test_inventory_unload_joins_executor_and_prevents_late_entry_updates(monkeypatch, cancel_service):
+    frontend = AsyncMock()
+    monkeypatch.setattr(integration, "async_register_frontend", frontend)
     client = TuyaRecordingsClient({})
     entered, release = threading.Event(), threading.Event()
     entry = SimpleNamespace(entry_id="entry", data={"native_app_session": SAVED}, options={})
@@ -279,6 +281,7 @@ def test_inventory_unload_joins_executor_and_prevents_late_entry_updates(monkeyp
                     await service
             assert owned.done() and "entry" not in hass.data[DOMAIN]
             updates.assert_not_called()
+            frontend.assert_awaited_once_with(hass, enabled=True)
         finally:
             release.set()
             await asyncio.gather(service, return_exceptions=True)
