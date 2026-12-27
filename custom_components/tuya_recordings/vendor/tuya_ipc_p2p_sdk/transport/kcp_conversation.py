@@ -128,6 +128,11 @@ class KcpConversation:
         return self._closed
 
     @property
+    def has_receive_handler(self) -> bool:
+        """Whether the owning session is actively consuming this channel."""
+        return not self._closed and self._handler is not None
+
+    @property
     def receive_sequence(self) -> int:
         """Return the next inbound KCP sequence expected by this conversation."""
         return self._next_receive_sequence

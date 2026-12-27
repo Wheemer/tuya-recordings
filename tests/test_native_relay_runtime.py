@@ -115,6 +115,7 @@ def test_cached_recording_rejects_other_fragment_before_clock_mapping(start, end
 def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
     tmp_path, monkeypatch, caplog, with_audio, dropped_audio, download_wire, native_requested, large_video, stream_fragment,
     reporter_codecs,
+    tcp_probe=False,
 ):
     import hashlib
     import subprocess
@@ -221,7 +222,8 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
         relay._connected = True
         relay._control = object()
         relay._ended = asyncio.get_running_loop().create_future()
-        relay._session = DirectSession(lambda _: None)
+        transport_writes = []
+        relay._session = DirectSession(transport_writes.append)
         relay.download_device_version = (1, 1) if download_wire == (11, 0) else (1, 2)
         async def query_recordings(day):
             page = await playback.query_recordings(day)
@@ -257,6 +259,30 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
                 ))
             else:
                 control(req, *download_wire, struct.pack("<3I", 0, 0, 1))
+            if tcp_probe:
+                from custom_components.tuya_recordings.lib.native_command_signaling import NativeCommandSignaling
+                from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.transport.kcp_segment import (
+                    CMD_WINDOW_ASK, CMD_WINDOW_TELL, parse_segments,
+                )
+                from custom_components.tuya_recordings.vendor.tuya_ipc_p2p_sdk.transport.relay_framing import (
+                    media_frame, unwrap_media_frame,
+                )
+                signaling = NativeCommandSignaling(
+                    token=None, device_id="camera", uid="uid", session_id="fixture",
+                    key=key, transmit_direct=lambda _: None, on_signal=lambda _: None,
+                    on_transport_control=relay._on_transport_control,
+                )
+                probe = build_segment(3, CMD_WINDOW_ASK, 0, 0, 0, 0, 0)
+                # Feed the authenticated TCP carrier while requiring every
+                # response and all actual media to use the LAN session.
+                signaling._input_tcp(unwrap_media_frame(key, media_frame(key, probe)[4:]))
+                replies = [segment for raw in transport_writes for segment in parse_segments(raw)]
+                assert any(segment.conversation == 3 and segment.command == CMD_WINDOW_TELL
+                           and segment.window > 0 and not segment.data for segment in replies)
+                assert signaling._transport_controls == 1 and signaling._blocked == 0
+                signaling._input_tcp(build_segment(3, CMD_PUSH, 0, 128, 0, 0, 0, b"not LAN media"))
+                assert signaling._blocked == 1 and relay._download_wire_records == 0
+                signaling._channel.close()
             sequence_number = 0
 
             def frame(kind, timestamp, data, task):
@@ -367,6 +393,15 @@ def test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
                 )
             else:
                 assert not saved.streams.audio
+
+
+@pytest.mark.parametrize("route", [(11, 0), (100, 8), (100, 16)])
+def test_media_sync_download_window_probe_over_tcp_keeps_media_on_lan(tmp_path, monkeypatch, caplog, route):
+    test_media_sync_keeps_sequential_downloads_inside_selected_fragments(
+        tmp_path, monkeypatch, caplog, with_audio=True, dropped_audio=False,
+        download_wire=route, native_requested=True, large_video=False,
+        stream_fragment=1, reporter_codecs=route == (100, 8), tcp_probe=True,
+    )
 
 
 @pytest.mark.parametrize("empty", [False, True])

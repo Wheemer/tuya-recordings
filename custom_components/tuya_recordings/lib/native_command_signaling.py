@@ -1,4 +1,4 @@
-"""APK native command signaling; TCP is never connected to the media router."""
+"""APK signaling and payload-free KCP control; TCP never delivers media."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from ..vendor.tuya_ipc_p2p_sdk.models.relay_token import RelayToken
 from ..vendor.tuya_ipc_p2p_sdk.signaling.handshake_signer import HandshakeSigner
 from ..vendor.tuya_ipc_p2p_sdk.transport.kcp_conversation import KcpConversation
 from ..vendor.tuya_ipc_p2p_sdk.transport.kcp_segment import (
-    CMD_PUSH, KcpSegment, build_segment, parse_segments,
+    CMD_ACK, CMD_PUSH, CMD_WINDOW_ASK, CMD_WINDOW_TELL, KcpSegment, build_segment, parse_segments,
 )
 from ..vendor.tuya_ipc_p2p_sdk.transport.relay_connection import RelayConnection
 
@@ -30,6 +30,7 @@ class NativeCommandSignaling:
         self, *, token: RelayToken | None, device_id: str, uid: str, session_id: str,
         key: bytes, transmit_direct: Callable[[bytes], None],
         on_signal: Callable[[dict], None],
+        on_transport_control: Callable[[KcpSegment], bool] | None = None,
     ) -> None:
         self._key = key
         self._device_id = device_id
@@ -37,6 +38,7 @@ class NativeCommandSignaling:
         self._session_id = session_id
         self._direct = transmit_direct
         self._on_signal = on_signal
+        self._on_transport_control = on_transport_control
         self._connection = None
         if token is not None:
             signer = HandshakeSigner(
@@ -62,6 +64,11 @@ class NativeCommandSignaling:
         self._signals = 0
         self._invalid = 0
         self._blocked = 0
+        self._blocked_media_pushes = 0
+        self._blocked_transport_controls = 0
+        self._transport_controls = 0
+        self._transport_control_details: list[str] = []
+        self._blocked_details: list[str] = []
         self._mismatches = 0
         self._failure = "none"
         self._input_source = "none"
@@ -181,7 +188,22 @@ class NativeCommandSignaling:
             self._invalid += 1
         for segment in segments:
             if segment.conversation != COMMAND_CONVERSATION:
+                if (segment.command in {CMD_ACK, CMD_WINDOW_ASK, CMD_WINDOW_TELL}
+                        and not segment.data and self._on_transport_control is not None
+                        and self._on_transport_control(segment)):
+                    self._transport_controls += 1
+                    self._transport_control_details.append(
+                        f"conversation={segment.conversation},command=0x{segment.command:02x}")
+                    del self._transport_control_details[:-8]
+                    continue
                 self._blocked += 1
+                self._blocked_media_pushes += int(segment.command == CMD_PUSH)
+                self._blocked_transport_controls += int(
+                    segment.command in {CMD_ACK, CMD_WINDOW_ASK, CMD_WINDOW_TELL})
+                self._blocked_details.append(
+                    f"conversation={segment.conversation},command=0x{segment.command:02x},"
+                    f"bytes={len(segment.data)}")
+                del self._blocked_details[:-8]
                 continue
             self._input_source = "TCP"
             self._input(segment)
@@ -306,6 +328,11 @@ class NativeCommandSignaling:
             f"signals={self._signals}, invalid={self._invalid}, "
             f"source={self._signal_source}, tcp_attempts={self._tcp_attempts}, "
             f"session_mismatches={self._mismatches}, blocked_media={self._blocked}, "
+            f"blocked_media_pushes={self._blocked_media_pushes}, "
+            f"blocked_transport_controls={self._blocked_transport_controls}, "
+            f"shared_transport_controls={self._transport_controls}, "
+            f"transport_control_details={self._transport_control_details or 'none'}, "
+            f"blocked_details={self._blocked_details or 'none'}, "
             f"failure={self._failure}, packets={packets}, "
             f"last_ack={self._last_ack}, pending_segments={self._channel.pending_count}, "
             f"next_receive_sequence={self._channel.receive_sequence}, "
