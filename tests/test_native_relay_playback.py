@@ -108,7 +108,7 @@ async def test_month_query_reports_actual_invalid_reply_size_and_transport(monke
     monkeypatch.setattr(playback, "_allocate_request_id", lambda: 42)
     requests = []
     monkeypatch.setattr(playback, "_send_control", requests.append)
-    async def receive(_queue):
+    async def receive(_queue, _predicate=None, _request_id=None):
         return NativeSimpleCommand(42, 1, 3, 0, bytes(8))
     monkeypatch.setattr(playback, "_receive_or_transport_failure", receive)
     with pytest.raises(NativeRelayPlaybackError, match="invalid size: 8 bytes") as error:

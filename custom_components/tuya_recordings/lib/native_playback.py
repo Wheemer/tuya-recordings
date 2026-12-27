@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .ffmpeg import ValidatedNativeOutput
 from .native_frames import (
     NATIVE_PLAYBACK_EVENT_VERSION,
     NativePlaybackFrameType,
@@ -54,7 +55,7 @@ class NativePlaybackSessionRunner:
         end: int,
         output_path: Path,
         **kwargs: Any,
-    ) -> None:
+    ) -> ValidatedNativeOutput | None:
         """Receive one recording as a browser-playable MP4 file."""
         request = native_playback_request(start, end, **kwargs)
         output_path = Path(output_path)
@@ -68,6 +69,7 @@ class NativePlaybackSessionRunner:
             audit.require_audio_video(allow_completed_video_only=True)
         if not looks_like_mp4(output_path):
             raise NativePlaybackError("APK-native playback did not create a media file")
+        return getattr(muxer, "validated_output", None)
 
     def stream_clip(
         self,
@@ -137,6 +139,10 @@ class NativePlaybackEventAudit:
         self.finished = False
         self.video_packets = 0
         self.audio_packets = 0
+
+    @property
+    def accepts_binary_frames(self) -> bool:
+        return bool(getattr(getattr(self._forward, "__self__", None), "accepts_binary_frames", False))
 
     def handle_event(self, event: dict[str, Any]) -> None:
         try:

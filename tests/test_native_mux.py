@@ -54,7 +54,7 @@ def media_info(codec_name, codec_id, *, frame_no=1, key_frame=False, sample_rate
     ("aac", 4, "aac"),
 ])
 @pytest.mark.parametrize("bframes,pyramid", [(0, 0), (3, 0), (8, 0), (3, 1), (8, 1)])
-def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec, bframes, pyramid):
+def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, stream_codec, bframes, pyramid, monkeypatch):
     from custom_components.tuya_recordings.lib.native_mux import (
         BROWSER_STREAM_VIDEO_CODEC,
         BROWSER_STREAM_VIDEO_OFFSET,
@@ -154,6 +154,15 @@ def test_hevc_video_audio_remux_and_thumbnail(tmp_path, audio_codec, codec_id, s
         assert thumb.ready
         audit.require_audio_video()
     assert thumbnail.read_bytes().startswith(b"\xff\xd8")
+    from custom_components.tuya_recordings.lib import ffmpeg
+    original_output = path.read_bytes()
+    final = tmp_path / "native-final.mp4"
+    assert cached.validated_output.matches(path)
+    with monkeypatch.context() as context:
+        context.setattr(ffmpeg, "_run_owned", lambda *a, **kw: pytest.fail("Duplicate HEVC finalization"))
+        ffmpeg.finalize_mp4_for_browser(path, final, validated_output=cached.validated_output)
+    assert final.read_bytes() == original_output
+    final.replace(path)
     with av.open(path) as output:
         assert output.streams.video[0].codec_context.name == "hevc"
         assert output.streams.audio[0].codec_context.name == stream_codec
@@ -235,10 +244,17 @@ def test_native_muxer_remuxes_raw_video_and_audio_packets(tmp_path, monkeypatch)
     received = []
 
     def mux(video_path, audio_path, packet_path, output, **kwargs):
-        received.append((video_path.read_bytes(), audio_path.read_bytes(), packet_path.read_bytes(), kwargs))
+        from custom_components.tuya_recordings.lib.native_packet_cache import _PacketTrack, _packet_tracks
+        assert not video_path.exists() and not audio_path.exists()
+        tracks = _packet_tracks(packet_path)
+        with _PacketTrack(packet_path, tracks[1]) as video, _PacketTrack(packet_path, tracks[2]) as audio:
+            received.append((video.read(), audio.read(), packet_path.read_bytes(), kwargs))
         output.write_bytes(b"mp4")
 
     monkeypatch.setattr(native_mux, "mux_camera_packets", mux)
+    from custom_components.tuya_recordings.lib.ffmpeg import _native_output_evidence
+    monkeypatch.setattr(native_mux, "validate_native_output",
+                        lambda path, **kwargs: _native_output_evidence(path, True))
     output = tmp_path / "clip.mp4"
     with NativePlaybackMuxer(output) as muxer:
         muxer.handle_event(event(NativePlaybackFrameType.STARTED))
@@ -327,6 +343,7 @@ def test_cached_idr_without_keyframe_flag_is_indexed_as_seekable(tmp_path):
     try:
         muxer.handle_event(event(NativePlaybackFrameType.MEDIA_CODEC,
             H264_CONFIGURED_PICTURE, media_info("h264", 27, key_frame=False)))
+        muxer._packet_handle.flush()
         kind, flags, *_ = PACKET_HEADER.unpack_from(muxer._packet_path.read_bytes())
         assert kind == 1 and flags == 1
     finally:

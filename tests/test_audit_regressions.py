@@ -93,12 +93,14 @@ def test_stale_response_never_renews_catalog_freshness(tmp_path):
 
     client = TuyaRecordingsClient({}, cache_path=tmp_path / "catalog.json")
     client._camera_index_cache = {"cameras": [], "generatedAt": "original"}
-    expiry = datetime.now(timezone.utc) - timedelta(minutes=10)
-    client._camera_index_cache_until = expiry
+    client._store_cache_locked(client._camera_index_cache, timedelta(minutes=-10))
+    expiry = client._camera_index_cache_until
+    before = (tmp_path / "catalog.json").read_bytes()
     stale = client._stale_cache(datetime.now(timezone.utc), "camera busy")
     assert stale["stale"]
     assert stale["generatedAt"] == "original"
     assert client._camera_index_cache_until == expiry
+    assert (tmp_path / "catalog.json").read_bytes() == before
     saved = json.loads((tmp_path / "catalog.json").read_text())
     assert abs((datetime.fromisoformat(saved["expiresAt"]) - expiry).total_seconds()) < 0.01
 
@@ -170,7 +172,11 @@ def test_inventory_refresh_rotates_backend_once_and_closes_gateway(monkeypatch, 
     assert "camera_name='Camera'" in caplog.text
     assert "category='sp'" in caplog.text
     assert "new-key" not in caplog.text
-    gateway.device_connection_inventory_data.assert_called_once_with(session, refresh_protocols=True)
+    gateway.device_connection_inventory_data.assert_called_once()
+    args, kwargs = gateway.device_connection_inventory_data.call_args
+    assert args == (session,)
+    assert kwargs["refresh_protocols"] is True
+    assert not kwargs["cancel_event"].is_set()
     assert updates["device_protocol_versions"] == {"new-camera": "2.3"}
     assert build.call_args.args[0]["device_protocol_versions"] == {"new-camera": "2.3"}
     gateway.session.close.assert_called_once()

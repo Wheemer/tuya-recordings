@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import queue
 import threading
+from bisect import bisect_right
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -90,16 +93,32 @@ class _TimelineCommands(queue.Queue):
 
 
 def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_root: Path = Path("/media"),
-                     timeline_bounds: tuple[int, int] | None = None) -> dict[str, Any]:
+                     timeline_bounds: tuple[int, int] | None = None,
+                     selected_camera: str | None = None, selected_date: str | None = None) -> dict[str, Any]:
     """Build panel data with private cache URLs independent of media mappings.
 
     media_root is retained for callers using the older helper signature.
     """
     cameras: list[dict[str, Any]] = []
     stats: dict[str, Any] = _empty_stats(client)
+    scoped = bool(selected_camera and selected_date)
+    if scoped:
+        stats["scope"] = "camera_day"
     storage_root = getattr(client, "media_storage_path", None)
-    video_files = _ready_file_sizes(Path(storage_root) / "videos", "*.mp4") if storage_root and timeline_bounds is None else None
-    thumbnail_files = _ready_file_sizes(Path(storage_root) / "thumbs", "*.jpg") if storage_root and timeline_bounds is None else None
+    video_files = thumbnail_files = None
+    if storage_root and timeline_bounds is None:
+        video_paths = thumbnail_paths = None
+        if scoped:
+            selected = [(str(camera.get("devId")), clip)
+                        for camera in index.get("cameras", []) if camera.get("devId") == selected_camera
+                        for clip in camera.get("clips", []) if clip.get("date") == selected_date
+                        and int(clip.get("start") or 0) and int(clip.get("end") or 0)]
+            video_paths = [client.clip_path(dev, int(clip["start"]), int(clip["end"]))
+                           for dev, clip in selected]
+            thumbnail_paths = [client.thumbnail_path(dev, int(clip["start"]), int(clip["end"]))
+                               for dev, clip in selected]
+        video_files = _ready_file_sizes(Path(storage_root) / "videos", "*.mp4", video_paths)
+        thumbnail_files = _ready_file_sizes(Path(storage_root) / "thumbs", "*.jpg", thumbnail_paths)
     cloud_activity_paused = bool(getattr(client, "cloud_activity_paused", False))
     media_cache_only = bool(getattr(client, "media_sync_enabled", False))
     playback_mode = "clips" if media_cache_only else "timeline"
@@ -137,6 +156,10 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
             clip_date = str(clip.get("date") or "")
             if not start or not end or not clip_date:
                 continue
+            if scoped:
+                dates.add(clip_date)
+                if dev_id != selected_camera or clip_date != selected_date:
+                    continue
             if timeline_bounds is not None:
                 dates.add(clip_date)
                 if start >= timeline_bounds[1] or end <= timeline_bounds[0]:
@@ -238,12 +261,17 @@ def build_panel_data(client: TuyaRecordingsClient, index: dict[str, Any], media_
             }
         )
     if timeline_bounds is None:
-        _add_storage_stats(stats, client, video_files, thumbnail_files)
+        if scoped:
+            _add_scoped_storage_stats(stats, client)
+        else:
+            _add_storage_stats(stats, client, video_files, thumbnail_files)
     _add_sync_stats(stats, client)
     order = getattr(client, "camera_order", [])
     ranks = {dev_id: rank for rank, dev_id in enumerate(order)}
     cameras.sort(key=lambda camera: ranks.get(camera["dev_id"], len(ranks)))
     return {
+        "scoped": scoped,
+        "scope": {"camera": selected_camera, "date": selected_date} if scoped else None,
         "title": NAME,
         "generated_at": index.get("generatedAt"),
         "warning": index.get("warning"),
@@ -404,19 +432,50 @@ def _add_storage_stats(
     stats["video_bytes"] = video_bytes
     stats["thumbnail_bytes"] = thumbnail_bytes
     stats["total_bytes"] = video_bytes + thumbnail_bytes
+    captured_at = dt_util.utcnow().isoformat()
+    stats["storage_stats"] = {"scope": "library", "status": "current", "captured_at": captured_at}
+    client._panel_storage_stats = (root.resolve(), captured_at, {
+        key: stats[key] for key in _STORAGE_STAT_FIELDS})
 
 
-def _ready_file_sizes(folder: Path, pattern: str) -> dict[Path, int]:
+_STORAGE_STAT_FIELDS = ("video_files", "thumbnail_files", "video_bytes", "thumbnail_bytes", "total_bytes")
+
+
+def _add_scoped_storage_stats(stats, client):
+    """Never label selected-day totals as global library storage usage."""
+    root = getattr(client, "media_storage_path", None)
+    snapshot = getattr(client, "_panel_storage_stats", None)
+    if snapshot is not None and root and snapshot[0] == Path(root).resolve():
+        stats.update(snapshot[2])
+        stats["storage_stats"] = {"scope": "library", "status": "snapshot", "captured_at": snapshot[1]}
+    else:
+        stats.update(dict.fromkeys(_STORAGE_STAT_FIELDS))
+        stats["storage_stats"] = {"scope": "library", "status": "unavailable", "captured_at": None}
+
+
+def _ready_file_sizes(folder: Path, pattern: str, paths=None) -> dict[Path, int]:
     """List ready media files once instead of statting every catalog row."""
-    if not folder.exists():
-        return {}
     ready: dict[Path, int] = {}
-    for path in folder.glob(pattern):
-        if not path.is_file():
-            continue
-        size = _file_size(path)
-        if size > 0:
-            ready[path] = size
+    if paths is not None:
+        for path in paths:
+            try:
+                if path.is_file() and (size := path.stat().st_size) > 0:
+                    ready[path] = size
+            except OSError:
+                continue
+        return ready
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not fnmatchcase(entry.name, pattern):
+                    continue
+                try:
+                    if entry.is_file() and (size := entry.stat().st_size) > 0:
+                        ready[Path(entry.path)] = size
+                except OSError:
+                    continue
+    except OSError:
+        pass
     return ready
 
 
@@ -580,9 +639,17 @@ def _add_notification_markers(camera, lookup, start, end):
               if item["start"] < end and item["end"] > start]
     if not ranges:
         return
+    merged = []
+    for left, right in sorted(ranges):
+        if merged and left <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(right, merged[-1][1]))
+        else:
+            merged.append((left, right))
+    starts = [left for left, _ in merged]
     known = {item["start"] for item in detections if item["ai_code"] == "person"}
     for stamp in lookup(camera["dev_id"], start, end):
-        if stamp not in known and any(left <= stamp < right for left, right in ranges):
+        position = bisect_right(starts, stamp) - 1
+        if stamp not in known and position >= 0 and stamp < merged[position][1]:
             detections.append({"start": stamp, "ai_code": "person", "ai_code_icon": ""})
             known.add(stamp)
 
@@ -652,7 +719,23 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
             data["catalog_refresh_pending"] = refresh_pending
             data["catalog_refresh_failed"] = client.browse_refresh_failed(dev_id)
         else:
-            data = await self.hass.async_add_executor_job(self._build_data, client)
+            selected_camera = request.query.get("camera")
+            selected_date = request.query.get("date")
+            if selected_date and not selected_camera:
+                available = client.cached_camera_index().get("cameras", [])
+                order = getattr(client, "camera_order", [])
+                ranks = {dev: rank for rank, dev in enumerate(order)}
+                available = sorted(available, key=lambda row: ranks.get(row.get("devId"), len(ranks)))
+                selected_camera = next((row.get("devId") for row in available if row.get("devId")), None)
+            if selected_camera and selected_date:
+                try:
+                    date.fromisoformat(selected_date)
+                except ValueError as err:
+                    raise web.HTTPBadRequest(reason="Invalid recording date") from err
+                data = await self.hass.async_add_executor_job(
+                    self._build_data, client, selected_camera, selected_date)
+            else:
+                data = await self.hass.async_add_executor_job(self._build_data, client)
             if client.background_work_paused:
                 data["selected_date"] = request.query.get("date", dt_util.now().date().isoformat())
         entries = _account_clients(self.hass)
@@ -867,8 +950,9 @@ class TuyaRecordingsPanelDataView(http.HomeAssistantView):
         return True
 
     @staticmethod
-    def _build_data(client: TuyaRecordingsClient) -> dict[str, Any]:
-        return build_panel_data(client, client.cached_camera_index())
+    def _build_data(client: TuyaRecordingsClient, selected_camera=None, selected_date=None) -> dict[str, Any]:
+        return build_panel_data(client, client.cached_camera_index(),
+                                selected_camera=selected_camera, selected_date=selected_date)
 
     def _client(self, entry_id=None, dev_id=None) -> TuyaRecordingsClient:
         return _select_client(self.hass, entry_id, dev_id)

@@ -308,6 +308,7 @@ def test_cached_reordered_h264_retains_pictures_audio_and_distinct_decode_clock(
             emit(media(extension, "h264", stamp + 100))
             from custom_components.tuya_recordings.lib.native_packet_cache import PACKET_HEADER
             from custom_components.tuya_recordings.lib.native_mux import _h264_nals
+            muxer._packet_handle.flush()
             indexed = io.BytesIO(muxer._packet_path.read_bytes())
             pictures = []
             while header := indexed.read(PACKET_HEADER.size):
@@ -339,7 +340,7 @@ def test_cached_reordered_h264_retains_pictures_audio_and_distinct_decode_clock(
         with NativePlaybackMuxer(output) as muxer:
             write_events(muxer)
         final = tmp_path / "final.mp4"
-        finalize_mp4_for_browser(output, final)
+        finalize_mp4_for_browser(output, final, validated_output=muxer.validated_output)
         output = final
     with av.open(str(output)) as result:
         assert hashes(result) == expected
@@ -416,7 +417,8 @@ def test_cached_picture_order_uses_index_not_raw_demux(tmp_path, monkeypatch, vi
 
     def open_source(path, *args, **kwargs):
         result = original(path, *args, **kwargs)
-        return RawVideo(result) if str(path).endswith(".video.h264") else result
+        from custom_components.tuya_recordings.lib.native_packet_cache import _PacketTrack
+        return RawVideo(result) if isinstance(path, _PacketTrack) and kwargs.get("format") == "h264" else result
 
     monkeypatch.setattr(av, "open", open_source)
     test_cached_reordered_h264_retains_pictures_audio_and_distinct_decode_clock(
@@ -427,7 +429,7 @@ def test_cached_picture_order_uses_index_not_raw_demux(tmp_path, monkeypatch, vi
     ("pcm_s16le", "pcm_s16le", 2), ("g711u", "pcm_mulaw", 1), ("g711a", "pcm_alaw", 1),
 ])
 @pytest.mark.parametrize("repeated_audio_clock", [False, True])
-def test_cache_preserves_raw_audio_and_uneven_video_clock(tmp_path, encoded_video, codec, expected, width, repeated_audio_clock):
+def test_cache_preserves_raw_audio_and_uneven_video_clock(tmp_path, encoded_video, codec, expected, width, repeated_audio_clock, monkeypatch):
     audio = (struct.pack("<hhhh", 0, 8192, -8192, 16384) * 2000 if width == 2
              else bytes([0x80, 0, 0xAA, 0x2A]) * 2000)
     events = [(100 + stamp, packet, False) for stamp, packet in
@@ -453,7 +455,10 @@ def test_cache_preserves_raw_audio_and_uneven_video_clock(tmp_path, encoded_vide
         assert b"".join(bytes(packet) for packet in packets if packet.stream.type == "audio") == retained_audio
     # The final client fast-start step must preserve these codecs too.
     final = tmp_path / "final.mp4"
-    finalize_mp4_for_browser(output, final)
+    from custom_components.tuya_recordings.lib import ffmpeg
+    with monkeypatch.context() as context:
+        context.setattr(ffmpeg, "_run_owned", lambda *a, **kw: pytest.fail("Redundant finalization"))
+        finalize_mp4_for_browser(output, final, validated_output=muxer.validated_output)
     with av.open(str(final)) as result:
         assert result.streams.audio[0].codec_context.name == expected
         final_times = [float(packet.pts * packet.time_base) for packet in result.demux(video=0) if packet.size]
@@ -482,6 +487,96 @@ def test_cache_preserves_raw_audio_and_uneven_video_clock(tmp_path, encoded_vide
         finally:
             browser.close()
     assert not list(tmp_path.glob("*.packets.tmp"))
+
+
+@pytest.mark.parametrize("stage", ["packet", "validation", "before_publish"])
+def test_cache_cancellation_never_publishes(tmp_path, encoded_video, monkeypatch, stage):
+    from custom_components.tuya_recordings.lib import native_packet_cache, native_mux
+    from custom_components.tuya_recordings.lib.commands import _WORK_CANCEL, CameraWorkCancelled
+    cancel = threading.Event()
+    output = tmp_path / "cancelled.mp4"
+    muxer = NativePlaybackMuxer(output)
+    if stage == "packet":
+        original = native_packet_cache._owned_packet
+        def owned(data):
+            cancel.set()
+            return original(data)
+        monkeypatch.setattr(native_packet_cache, "_owned_packet", owned)
+    else:
+        original = native_mux.validate_native_output
+        def validate(*args, **kwargs):
+            if stage == "validation":
+                cancel.set()
+            result = original(*args, **kwargs)
+            cancel.set()
+            return result
+        monkeypatch.setattr(native_mux, "validate_native_output", validate)
+    token = _WORK_CANCEL.set(cancel)
+    try:
+        with pytest.raises(CameraWorkCancelled):
+            with muxer:
+                for index, packet in enumerate(encoded_video):
+                    muxer.handle_event(media(packet, "h264", index * 200))
+                    muxer.handle_event(media(b"\x80" * 1600, "g711u", index * 200, audio=True))
+                handle = muxer._packet_handle
+    finally:
+        _WORK_CANCEL.reset(token)
+        muxer.cleanup()
+    assert handle.closed and muxer._packet_handle is None
+    assert muxer.validated_output is None and not output.exists()
+    assert not list(tmp_path.glob("*.tmp*"))
+
+
+def test_binary_pipeline_real_media_keeps_audio_video_and_seek(tmp_path, encoded_video, monkeypatch):
+    from custom_components.tuya_recordings.lib.native_frames import NativePlaybackEventSink
+    from custom_components.tuya_recordings.lib.native_playback import NativePlaybackEventAudit
+    output = tmp_path / "binary.mp4"
+    audio = bytes([0x80, 0, 0xAA, 0x2A]) * 400
+    monkeypatch.setattr(base64, "b64decode", lambda *a, **kw: pytest.fail("Binary payload decoded"))
+    with NativePlaybackMuxer(output) as muxer:
+        audit = NativePlaybackEventAudit(muxer.handle_event)
+        sink = NativePlaybackEventSink(audit.handle_event, protocol=1)
+        sink.started()
+        for index, packet in enumerate(encoded_video):
+            sink.media_codec(packet, av_channel=0, frame_no=index, codec_id=27,
+                is_key_frame=index == 0, timestamp=index * 200)
+            sink.media_codec(audio, av_channel=1, frame_no=index, codec_id=133,
+                is_key_frame=False, timestamp=index * 200, sample_rate=8000, channels=1)
+        sink.finished()
+        audit.require_audio_video()
+    with av.open(output) as result:
+        packets = [packet for packet in result.demux() if packet.size]
+        assert b"".join(bytes(packet) for packet in packets if packet.stream.type == "audio") == audio * len(encoded_video)
+        times = [float(packet.pts * packet.time_base) for packet in packets if packet.stream.type == "video"]
+        assert times == pytest.approx([index * 0.2 for index in range(len(encoded_video))], abs=0.001)
+    with av.open(output) as result:
+        assert len(list(result.decode(video=0))) == len(encoded_video)
+        result.seek(0)
+        assert len(list(result.decode(video=0))) == len(encoded_video)
+    with av.open(output) as result:
+        assert any(any(bytes(plane)) for frame in result.decode(audio=0) for plane in frame.planes)
+    assert muxer.validated_output.matches(output)
+
+
+def test_native_output_evidence_rejects_replacement_and_audio_policy(tmp_path, encoded_video, monkeypatch):
+    from custom_components.tuya_recordings.lib import ffmpeg
+    output = tmp_path / "video_only.mp4"
+    monkeypatch.setattr(ffmpeg, "_run_owned", lambda *a, **kw: pytest.fail("Native validation must use PyAV"))
+    with NativePlaybackMuxer(output, require_audio=False) as muxer:
+        for index, packet in enumerate(encoded_video):
+            muxer.handle_event(media(packet, "h264", index * 200))
+    evidence = muxer.validated_output
+    assert evidence.matches(output, require_audio=False)
+    assert not evidence.matches(output, require_audio=True)
+    original = output.read_bytes()
+    replacement = tmp_path / "replacement.mp4"
+    replacement.write_bytes(original)
+    replacement.replace(output)
+    assert not evidence.matches(output, require_audio=False)
+    calls = []
+    monkeypatch.setattr(ffmpeg, "_finalize_mp4_for_browser", lambda *a, **kw: calls.append(kw))
+    ffmpeg.finalize_mp4_for_browser(output, tmp_path / "final.mp4", require_audio=False, validated_output=evidence)
+    assert len(calls) == 1
 
 
 def test_cache_rejects_invalid_camera_clock_and_cleans_up(tmp_path, encoded_video):

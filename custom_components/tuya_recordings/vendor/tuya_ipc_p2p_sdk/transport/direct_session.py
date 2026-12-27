@@ -17,6 +17,7 @@ CONTROL_CONVERSATION = 0
 VIDEO_CONVERSATION = 1
 _MAX_CONVERSATION_ID = (1 << 32) - 1
 _MAX_CONVERSATIONS = 16
+_MAX_DIAGNOSTIC_KEYS = 64
 
 
 class DirectSession:
@@ -27,6 +28,7 @@ class DirectSession:
         self._on_failure = on_failure
         self._conversations: dict[int, KcpConversation] = {}
         self._segment_counts: dict[tuple[int, int], int] = {}
+        self._unclassified_segments = 0
         self._malformed_datagrams = 0
         self._closed = False
         self._signaling_handler = None
@@ -69,7 +71,10 @@ class DirectSession:
             return
         for segment in segments:
             key = (segment.conversation, segment.command)
-            self._segment_counts[key] = self._segment_counts.get(key, 0) + 1
+            if key in self._segment_counts or len(self._segment_counts) < _MAX_DIAGNOSTIC_KEYS:
+                self._segment_counts[key] = self._segment_counts.get(key, 0) + 1
+            else:
+                self._unclassified_segments += 1
             if segment.conversation == 0x010000F3 and self._signaling_handler is not None:
                 self._signaling_handler(segment)
                 continue
@@ -101,7 +106,8 @@ class DirectSession:
             f"{conversation}:0x{command:02x}={count}"
             for (conversation, command), count in sorted(self._segment_counts.items())
         ) or "none"
-        return f"routed={routed}, malformed_datagrams={self._malformed_datagrams}"
+        return (f"routed={routed}, malformed_datagrams={self._malformed_datagrams}, "
+                f"unclassified_segments={self._unclassified_segments}")
 
     async def async_close(self) -> None:
         """Close every conversation without touching any cloud relay."""

@@ -1,5 +1,7 @@
 """Remux native callback packets with their camera clock; never encode frames."""
 
+from bisect import bisect_right
+from array import array
 from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
@@ -7,6 +9,7 @@ import io
 import logging
 from pathlib import Path
 import struct
+import sys
 
 import av
 
@@ -14,6 +17,13 @@ from .commands import _WORK_CANCEL, CameraWorkCancelled
 
 PACKET_HEADER = struct.Struct(">BBQQI")
 MAX_PACKET_BYTES = 8 * 1024 * 1024
+MAX_PACKET_INDEX_BYTES = 32 * 1024 * 1024
+_INDEX_BLOCK_RECORDS = 1024
+_INDEX_BLOCK_WORDS = 3 * _INDEX_BLOCK_RECORDS
+_INDEX_BLOCK_BYTES = _INDEX_BLOCK_WORDS * array("Q").itemsize
+# Fixed blocks avoid array growth over-allocation and per-packet Python objects.
+# Reserve array headers and ample block-list pointer capacity before allocation.
+_INDEX_BLOCK_RESERVATION = _INDEX_BLOCK_BYTES + sys.getsizeof(array("Q")) + 128
 RAW_AUDIO_FORMATS = {"pcm_s16le": "s16le", "g711u": "mulaw", "g711a": "alaw"}
 _LOGGER = logging.getLogger(__name__)
 _SD_CLOCK_GAP = Fraction(1050, 1000)
@@ -510,12 +520,139 @@ def _reordered_video_timing(video, packet_path: Path, origin: Fraction):
     return [(times[ranks[i]], times[i] - delay) for i in range(count)]
 
 
+def _check_cancelled():
+    cancellation = _WORK_CANCEL.get()
+    if cancellation is not None and cancellation.is_set():
+        raise CameraWorkCancelled("Native packet remux cancelled")
+
+
+@dataclass
+class _PacketIndexBudget:
+    allocated: int = 0
+
+    def reserve_block(self):
+        if self.allocated + _INDEX_BLOCK_RESERVATION > MAX_PACKET_INDEX_BYTES:
+            raise ValueError("Native packet index exceeds aggregate byte budget")
+        self.allocated += _INDEX_BLOCK_RESERVATION
+
+
+class _PacketIndex:
+    """Compact fixed blocks; sequence access exposes starts without a copy."""
+
+    def __init__(self, budget):
+        self.budget = budget
+        self.blocks = []
+        self.count = 0
+        self.length = 0
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        return self.blocks[index // _INDEX_BLOCK_RECORDS][3 * (index % _INDEX_BLOCK_RECORDS)]
+
+    def append(self, offset, size):
+        _check_cancelled()
+        slot = self.count % _INDEX_BLOCK_RECORDS
+        if slot == 0:
+            self.budget.reserve_block()
+            self.blocks.append(array("Q", [0]) * _INDEX_BLOCK_WORDS)
+        block = self.blocks[-1]
+        word = slot * 3
+        block[word] = self.length
+        block[word + 1] = offset
+        block[word + 2] = size
+        self.length += size
+        self.count += 1
+
+    def packet(self, index):
+        block = self.blocks[index // _INDEX_BLOCK_RECORDS]
+        word = 3 * (index % _INDEX_BLOCK_RECORDS)
+        return block[word], block[word + 1], block[word + 2]
+
+
+class _PacketTrack(io.RawIOBase):
+    """Seekable elementary view over the one canonical packet payload store."""
+
+    def __init__(self, path, entries):
+        super().__init__()
+        self.source = path.open("rb")
+        self.entries = entries
+        self.length = entries.length
+        self.position = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=0):
+        position = offset + (self.position if whence == 1 else self.length if whence == 2 else 0)
+        if whence not in (0, 1, 2) or position < 0:
+            raise ValueError("Invalid packet track seek")
+        self.position = position
+        return position
+
+    def read(self, size=-1):
+        _check_cancelled()
+        remaining = max(0, self.length - self.position)
+        remaining = remaining if size < 0 else min(size, remaining)
+        chunks = []
+        while remaining:
+            _check_cancelled()
+            index = bisect_right(self.entries, self.position) - 1
+            start, offset, length = self.entries.packet(index)
+            count = min(remaining, start + length - self.position)
+            self.source.seek(offset + self.position - start)
+            data = self.source.read(count)
+            if len(data) != count:
+                raise ValueError("Native packet data is truncated")
+            chunks.append(data)
+            self.position += count
+            remaining -= count
+        return b"".join(chunks)
+
+    def close(self):
+        self.source.close()
+        super().close()
+
+
+def _packet_tracks(path):
+    budget = _PacketIndexBudget()
+    entries = {1: _PacketIndex(budget), 2: _PacketIndex(budget)}
+    length = path.stat().st_size
+    with path.open("rb") as source:
+        while header := source.read(PACKET_HEADER.size):
+            _check_cancelled()
+            if len(header) != PACKET_HEADER.size:
+                raise ValueError("Native packet index is truncated")
+            kind, flags, stamp, scale, size = PACKET_HEADER.unpack(header)
+            if kind not in entries or not 0 < scale <= 1_000_000 or not 0 < size <= MAX_PACKET_BYTES:
+                raise ValueError("Native packet index contains invalid metadata")
+            if source.tell() + size > length:
+                raise ValueError("Native packet data is truncated")
+            entries[kind].append(source.tell(), size)
+            source.seek(size, 1)
+    return entries
+
+
 def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
                        output_path: Path, *, audio_codec: str, sample_rate: int,
                        channels: int, origin: Fraction, video_codec: str = "h264") -> None:
     """Copy compressed/PCM packets into an ISO/QuickTime-family container."""
+    _check_cancelled()
     with ExitStack() as stack:
-        video = stack.enter_context(av.open(str(video_path), format=video_codec))
+        tracks = _packet_tracks(packet_path)
+        video_source = stack.enter_context(_PacketTrack(packet_path, tracks[1]))
+        video = stack.enter_context(av.open(video_source, format=video_codec))
         video_timing = _reordered_video_timing(video, packet_path, origin)
         video_index = 0
         audio = None
@@ -523,7 +660,8 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
             audio_format = RAW_AUDIO_FORMATS.get(audio_codec, "aac")
             options = ({"sample_rate": str(sample_rate), "ch_layout": "mono" if channels == 1 else "stereo"}
                        if audio_codec in RAW_AUDIO_FORMATS else {})
-            audio = stack.enter_context(av.open(str(audio_path), format=audio_format, options=options))
+            audio_source = stack.enter_context(_PacketTrack(packet_path, tracks[2]))
+            audio = stack.enter_context(av.open(audio_source, format=audio_format, options=options))
         # QuickTime sample entries retain G.711/PCM bytes without conversion.
         container = "mov" if audio_codec in RAW_AUDIO_FORMATS else "mp4"
         target = stack.enter_context(av.open(str(output_path), "w", format=container,
@@ -540,6 +678,7 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
         previous = {}
         with packet_path.open("rb") as source:
             while header := source.read(PACKET_HEADER.size):
+                _check_cancelled()
                 if len(header) != PACKET_HEADER.size:
                     raise ValueError("Native packet index is truncated")
                 kind, flags, timestamp, scale, size = PACKET_HEADER.unpack(header)
@@ -567,6 +706,7 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
                     target.mux(old)
                 pending[kind] = packet
         for kind, packet in pending.items():
+            _check_cancelled()
             if kind == 2 and audio_codec in RAW_AUDIO_FORMATS:
                 width = 2 if audio_codec == "pcm_s16le" else 1
                 packet.duration = round(Fraction(packet.size, width * channels * sample_rate) * 1_000_000)
@@ -577,3 +717,4 @@ def mux_camera_packets(video_path: Path, audio_path: Path, packet_path: Path,
             else:
                 packet.duration = intervals.get(kind, 40_000)
             target.mux(packet)
+        _check_cancelled()

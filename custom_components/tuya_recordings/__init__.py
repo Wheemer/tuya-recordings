@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from contextvars import copy_context
 from datetime import timedelta
@@ -74,6 +75,9 @@ SERVICE_SYNC_MEDIA = "sync_media"
 SERVICE_POPULATE_THUMBNAILS = "populate_thumbnails"
 DATA_CAMERA_WORK_TASK = "camera_work_task"
 DATA_CATALOG_REFRESH_TASK = "catalog_refresh_task"
+DATA_INVENTORY_REFRESH_TASK = "inventory_refresh_task"
+DATA_INVENTORY_REFRESH_CANCEL = "inventory_refresh_cancel"
+DATA_UNLOADING = "unloading"
 DATA_MANUAL_REFRESH_LOCK = "manual_refresh_lock"
 DATA_MEDIA_SYNC_RUNNING = "media_sync_running"
 DATA_MEDIA_SYNC_PENDING = "media_sync_pending"
@@ -373,12 +377,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
     entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if isinstance(entry_data, dict) and isinstance(entry_data.get("client"), TuyaRecordingsClient):
+        entry_data[DATA_UNLOADING] = True
+        if cancellation := entry_data.get(DATA_INVENTORY_REFRESH_CANCEL):
+            cancellation.set()
         if monitor := entry_data.get(STORAGE_REPAIRS):
             monitor.close()
         _async_cancel_media_sync_schedule(entry_data)
         await hass.async_add_executor_job(entry_data["client"].close)
         await async_pause_camera_work(hass, entry.entry_id)
-        tasks = [task for key in (DATA_CAMERA_WORK_TASK, DATA_CATALOG_REFRESH_TASK)
+        tasks = [task for key in (DATA_CAMERA_WORK_TASK, DATA_CATALOG_REFRESH_TASK, DATA_INVENTORY_REFRESH_TASK)
                  if isinstance(task := entry_data.get(key), asyncio.Task) and not task.done()]
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=10)
@@ -407,6 +414,49 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return await async_setup_entry(hass, entry)
 
 
+async def _async_refresh_inventory(hass: HomeAssistant, entry_data: dict) -> None:
+    """Own the executor work independently of the service caller's lifetime."""
+    if entry_data.get(DATA_UNLOADING):
+        raise CameraWorkCancelled("Entry is unloading")
+    task = entry_data.get(DATA_INVENTORY_REFRESH_TASK)
+    if task is not None and not task.done():
+        raise CameraWorkBusy("Inventory refresh is already running")
+    cancel_event = threading.Event()
+    entry_data[DATA_INVENTORY_REFRESH_CANCEL] = cancel_event
+    entry = entry_data["entry"]
+    runtime_data = _entry_runtime_data(entry)
+
+    def refresh():
+        with camera_work_scope(cancel_event):
+            if cancel_event.is_set():
+                raise CameraWorkCancelled("Inventory refresh cancelled")
+            return entry_data["client"].refresh_inventory(runtime_data)
+
+    async def run():
+        updates = await hass.async_add_executor_job(copy_context().run, refresh)
+        if (cancel_event.is_set() or entry_data.get(DATA_UNLOADING)
+                or hass.data.get(DOMAIN, {}).get(entry.entry_id) is not entry_data):
+            raise CameraWorkCancelled("Inventory refresh cancelled")
+        hass.config_entries.async_update_entry(entry, data={**entry.data, **updates})
+
+    task = asyncio.create_task(run())
+    entry_data[DATA_INVENTORY_REFRESH_TASK] = task
+
+    def finished(done):
+        if entry_data.get(DATA_INVENTORY_REFRESH_TASK) is done:
+            entry_data.pop(DATA_INVENTORY_REFRESH_TASK, None)
+            entry_data.pop(DATA_INVENTORY_REFRESH_CANCEL, None)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(finished)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        raise
+
+
 def _async_register_services(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, SERVICE_REFRESH):
         return
@@ -414,6 +464,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def refresh_recordings(call) -> None:
         entries = _entries_for_call(hass, call.data.get(CONF_ENTRY_ID))
         for entry_data in entries:
+            if entry_data.get(DATA_UNLOADING):
+                continue
             if entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE):
                 _LOGGER.info("Skipping Tuya Recordings refresh during interactive playback")
                 continue
@@ -441,7 +493,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
                         )
                         entry_data["client"].interrupt_catalog_refresh()
                         await asyncio.shield(task)
-                    if entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE) or _entry_cloud_paused(entry_data):
+                    if (entry_data.get(DATA_UNLOADING)
+                            or entry_data.get(DATA_INTERACTIVE_PLAYBACK_ACTIVE) or _entry_cloud_paused(entry_data)):
                         _LOGGER.info(
                             "Tuya Recordings manual refresh deferred request_id=%s reason=playback_or_pause",
                             MANUAL_REFRESH_ID.get(),
@@ -450,10 +503,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
                     client = entry_data["client"]
                     entry = entry_data["entry"]
                     if CONF_NATIVE_APP_SESSION in getattr(entry, "data", {}):
-                        updates = await hass.async_add_executor_job(
-                            copy_context().run, client.refresh_inventory, _entry_runtime_data(entry),
-                        )
-                        hass.config_entries.async_update_entry(entry, data={**entry.data, **updates})
+                        await _async_refresh_inventory(hass, entry_data)
+                    if entry_data.get(DATA_UNLOADING):
+                        continue
                     if client.media_sync_enabled:
                         await hass.async_add_executor_job(
                             copy_context().run, manual_catalog_refresh()(client.refresh_recent_recordings),
@@ -462,7 +514,12 @@ def _async_register_services(hass: HomeAssistant) -> None:
                         await _async_request_catalog_refresh(
                             hass, entry_data["entry"].entry_id, "service", wait=True
                         )
+            except CameraWorkCancelled:
+                _LOGGER.info("Tuya Recordings manual refresh cancelled request_id=%s", MANUAL_REFRESH_ID.get())
+                continue
             except TuyaRecordingsAuthError as exc:
+                if entry_data.get(DATA_UNLOADING):
+                    continue
                 _LOGGER.warning(
                     "Tuya Recordings manual refresh needs reauthentication request_id=%s",
                     MANUAL_REFRESH_ID.get(),
@@ -482,7 +539,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
                         MANUAL_REFRESH_ID.get(), time.monotonic() - started,
                     )
                     MANUAL_REFRESH_ID.reset(request_token)
-            async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry_data["entry"].entry_id)
+            if not entry_data.get(DATA_UNLOADING):
+                async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry_data["entry"].entry_id)
 
     async def clear_cache(call) -> None:
         entries = _entries_for_call(hass, call.data.get(CONF_ENTRY_ID))

@@ -15,6 +15,7 @@ from typing import Any, Protocol
 from PIL import Image, UnidentifiedImageError
 
 from .commands import CAMERA_COMMANDS, CameraWorkCancelled, Cancellation
+from .ffmpeg import ValidatedNativeOutput
 from .native_mux import (
     NativePlaybackBrowserStreamMuxer,
     NativePlaybackInteractiveBrowserMuxer,
@@ -90,7 +91,7 @@ class RecordingBackend(Protocol):
         end: int,
         output_path: Path,
         **kwargs: Any,
-    ) -> None:
+    ) -> ValidatedNativeOutput | None:
         """Receive selected recording media from an APK playback stream."""
 
     def stream_clip(
@@ -333,7 +334,7 @@ class ApkNativeRecordingBackend:
         end: int,
         output_path: Path,
         **kwargs: Any,
-    ) -> None:
+    ) -> ValidatedNativeOutput | None:
         del config, auth
         native_playback_request(start, end, **kwargs)
         output_path = Path(output_path)
@@ -347,7 +348,7 @@ class ApkNativeRecordingBackend:
             start_stream = self._call_required(session, "start_playback_stream", "startPlayBack")
             try:
                 kwargs["native_download"] = True
-                _runner(start_stream, self._muxer_factory, self._stream_muxer_factory).receive_clip(
+                return _runner(start_stream, self._muxer_factory, self._stream_muxer_factory).receive_clip(
                     start,
                     end,
                     output_path,

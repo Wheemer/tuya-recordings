@@ -105,6 +105,8 @@ _THUMBNAIL_RESPONSE_TIMEOUT_SECONDS = 15.0
 _RENDEZVOUS_SUFFIX_LENGTH = 8
 _CONTROL_QUEUE_LIMIT = 64
 _MEDIA_QUEUE_LIMIT = 256
+_MEDIA_QUEUE_BYTES = 16 * 1024 * 1024
+_CONTROL_QUEUE_BYTES = 16 * 1024 * 1024
 _VIDEO_CONVERSATION = 1
 _AUDIO_CONVERSATION = 2
 _VIDEO_RTP_PAYLOAD_TYPE = 96
@@ -150,6 +152,56 @@ class NativeRelayPlaybackError(RuntimeError):
 
 class NativeSdStatusTimeout(NativeRelayPlaybackError):
     """The camera did not report SD readiness within the existing deadline."""
+
+
+class _PayloadQueue(asyncio.Queue):
+    """Count and payload-byte bounded queue, including selective control reads."""
+
+    def __init__(self, maxsize: int, byte_limit: int) -> None:
+        super().__init__(maxsize=maxsize)
+        self.byte_limit = byte_limit
+        self.queued_bytes = 0
+        self._changed = asyncio.Event()
+
+    def put_nowait(self, item: Any) -> None:
+        if self.queued_bytes + len(getattr(item, "payload", b"")) > self.byte_limit:
+            raise asyncio.QueueFull
+        super().put_nowait(item)
+        self._changed.set()
+
+    def _put(self, item: Any) -> None:
+        super()._put(item)
+        self.queued_bytes += len(getattr(item, "payload", b""))
+
+    def _get(self) -> Any:
+        item = super()._get()
+        self.queued_bytes -= len(getattr(item, "payload", b""))
+        return item
+
+    async def get_matching(
+        self, predicate: Callable[[Any], bool], request_id: int | None = None
+    ) -> Any:
+        # Operations before the wait are atomic on the transport event loop.
+        # Leave future ACKs in their original order and within the same budget.
+        while True:
+            if request_id is not None:
+                # Task IDs occupy the high word, not the monotonic request
+                # sequence. Allocation fails before the low word can wrap.
+                # Prune the whole queue, including stale replies after a match.
+                for _ in range(self.qsize()):
+                    if (self._queue[0].request_id & 0xFFFF) < (request_id & 0xFFFF):
+                        self.get_nowait()
+                    else:
+                        self._queue.rotate(-1)
+            self._changed.clear()
+            for index, item in enumerate(self._queue):
+                if predicate(item):
+                    self._queue.rotate(-index)
+                    try:
+                        return self.get_nowait()
+                    finally:
+                        self._queue.rotate(index)
+            await self._changed.wait()
 
 
 class NativeRelayPlaybackSession:
@@ -206,11 +258,11 @@ class NativeRelayPlaybackSession:
             f"smart/mb/{app_session['uid']}",
             f"{app_session['partner_identity']}/mb/{app_session['uid']}",
         )
-        self._control_messages: asyncio.Queue[NativeSimpleCommand] = asyncio.Queue(
-            maxsize=_CONTROL_QUEUE_LIMIT
+        self._control_messages = _PayloadQueue(
+            _CONTROL_QUEUE_LIMIT, _CONTROL_QUEUE_BYTES
         )
-        self._media_frames: asyncio.Queue[NativePlaybackStreamFrame] = asyncio.Queue(
-            maxsize=_MEDIA_QUEUE_LIMIT
+        self._media_frames = _PayloadQueue(
+            _MEDIA_QUEUE_LIMIT, _MEDIA_QUEUE_BYTES
         )
         self._parser = NativePlaybackStreamParser()
         self._control_decoder = NativeSimpleCommandDecoder()
@@ -220,6 +272,7 @@ class NativeRelayPlaybackSession:
         self._auxiliary_lan_offer_sent = False
         self._failed_lan_answer_details = "not_open"
         self._answer_mqtt: MotoClient | None = None
+        self._auxiliary_mqtt_task: asyncio.Task[None] | None = None
         self._lan_answers_alive = False
         self._mqtt_answers_alive = False
         self._answer_source = "none"
@@ -618,12 +671,20 @@ class NativeRelayPlaybackSession:
             self._signaling_path = "lan"
             self._lan_status = "connecting"
             self._connect_phase = "lan_connect"
+            auxiliary = None
+            if self._answer is not None and self._answer_mqtt is None and config.mqtt_protocol_version:
+                auxiliary = asyncio.create_task(self._connect_auxiliary_mqtt(
+                    self._stream_config.p2p_session.session_id
+                ))
+                self._auxiliary_mqtt_task = auxiliary
             try:
                 await lan.async_connect()
                 self._lan_status = "socket_open"
                 self._lan_answers_alive = True
-                if self._answer is not None and self._answer_mqtt is None and config.mqtt_protocol_version:
-                    await self._connect_auxiliary_mqtt(self._stream_config.p2p_session.session_id)
+                if auxiliary is not None:
+                    # Overlap discovery/connect, not the offer: APK answer
+                    # subscriptions must be complete before sending it.
+                    await auxiliary
                 self._offer_status = "sending"
                 self._connect_phase = "lan_offer"
                 _LOGGER.debug("Native SD offer selected: %s", self.transport_diagnostics)
@@ -634,13 +695,26 @@ class NativeRelayPlaybackSession:
                 return
             except NativeLanUnavailableError:
                 self._lan_status = "unavailable"
+                if auxiliary is not None:
+                    # Reuse this one connection for the existing MQTT fallback.
+                    # A failed auxiliary attempt must not cause a second dial.
+                    await auxiliary
                 await self._close_failed_lan(lan)
+                if auxiliary is not None and self._answer_mqtt is None:
+                    raise NativeRelayPlaybackError("LAN and MQTT answer listeners unavailable")
             except NativeLanSignalError as err:
                 self._lan_status = "failed"
                 await self._close_failed_lan(lan)
                 raise NativeRelayPlaybackError(
                     f"Camera did not complete local P2P signaling ({self.transport_diagnostics})"
                 ) from err
+            finally:
+                if auxiliary is not None:
+                    if not auxiliary.done():
+                        auxiliary.cancel()
+                    if not await _bounded_cleanup(asyncio.gather(auxiliary, return_exceptions=True)):
+                        raise NativeRelayPlaybackError("MQTT answer setup cleanup timed out")
+                    self._auxiliary_mqtt_task = None
         if not self._http_initialized and self._requires_http_token():
             await self._initialize_http_offer(trace_id)
             sdp = self._require_offer().sdp
@@ -803,11 +877,16 @@ class NativeRelayPlaybackSession:
             dp_query_device_id=self._native_config.sd_status_mqtt_device_id,
         )
     async def _connect_auxiliary_mqtt(self, session_id: str) -> None:
-        """Subscribe for answers without making broker availability a LAN gate."""
+        """Prepare the APK answer listener using the normal MQTT stage budgets."""
         mqtt = self._new_mqtt_client(session_id)
         self._answer_mqtt = mqtt
         try:
             await mqtt.async_connect()
+        except asyncio.CancelledError:
+            if not await _bounded_cleanup(mqtt.async_close()):
+                raise NativeRelayPlaybackError("MQTT answer listener cleanup timed out")
+            self._answer_mqtt = None
+            raise
         except (TuyaIpcP2pError, OSError, TimeoutError) as error:
             self._mqtt_answers_alive = False
             self._answer_channel_failures["MQTT"] = type(error).__name__
@@ -1324,7 +1403,9 @@ class NativeRelayPlaybackSession:
         pages = None
         next_page = 1
         for _ in range(1024):
-            command = await self._receive_or_transport_failure(self._control_messages)
+            command = await self._receive_or_transport_failure(
+                self._control_messages, lambda command: command.request_id == request_id, request_id
+            )
             if command.request_id != request_id:
                 continue
             page = decode(command)
@@ -1359,7 +1440,9 @@ class NativeRelayPlaybackSession:
                 request = self._allocate_request_id()
                 self._send_control(encode_paged_catalog_request(request_id=request, channel=0, day=day, page=index))
                 while True:
-                    command = await self._receive_or_transport_failure(self._control_messages)
+                    command = await self._receive_or_transport_failure(
+                        self._control_messages, lambda command: command.request_id == request, request
+                    )
                     if command.request_id == request:
                         break
                 try:
@@ -1392,7 +1475,9 @@ class NativeRelayPlaybackSession:
         request_id = self._allocate_request_id()
         self._send_control(encode_recording_month_request(request_id=request_id, channel=0, month=month))
         while True:
-            command = await self._receive_or_transport_failure(self._control_messages)
+            command = await self._receive_or_transport_failure(
+                self._control_messages, lambda command: command.request_id == request_id, request_id
+            )
             if command.request_id == request_id:
                 try:
                     return decode_recording_month_reply(command, request_id=request_id, month=month)
@@ -1440,7 +1525,9 @@ class NativeRelayPlaybackSession:
                     )
                 )
                 while True:
-                    command = await self._receive_or_transport_failure(self._control_messages)
+                    command = await self._receive_or_transport_failure(
+                        self._control_messages, lambda command: command.request_id == request_id, request_id
+                    )
                     if command.request_id != request_id:
                         continue
                     try:
@@ -1496,7 +1583,7 @@ class NativeRelayPlaybackSession:
             async with asyncio.timeout(_THUMBNAIL_RESPONSE_TIMEOUT_SECONDS):
                 while True:
                     command = await self._receive_or_transport_failure(
-                        self._control_messages
+                        self._control_messages, lambda command: command.request_id == request_id, request_id
                     )
                     if command.request_id != request_id:
                         continue
@@ -1699,7 +1786,12 @@ class NativeRelayPlaybackSession:
         try:
             async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
                 while not self._download_ready.is_set():
-                    await self._receive_or_transport_failure(self._control_messages)
+                    await self._receive_or_transport_failure(
+                        self._control_messages,
+                        lambda command: command.request_id == stream_id
+                        and (command.high_command, command.low_command) == route,
+                        stream_id,
+                    )
         except BaseException:
             await self.stop()
             raise
@@ -1810,7 +1902,7 @@ class NativeRelayPlaybackSession:
         """Discard every decoder-bound state before a new playback stream."""
         self._rtp_header_trace_count = 0
         self.audio_records_received = 0
-        self._media_frames = asyncio.Queue(maxsize=_MEDIA_QUEUE_LIMIT)
+        self._media_frames = _PayloadQueue(_MEDIA_QUEUE_LIMIT, _MEDIA_QUEUE_BYTES)
         self._playback_complete = asyncio.Event()
         self._parser = NativePlaybackStreamParser()
         self._rtp_packets.clear()
@@ -1828,6 +1920,7 @@ class NativeRelayPlaybackSession:
         if (self._closed and self._session is None and self._moto is None
                 and self._status_lan is None and self._answer_lan is None
                 and self._answer_mqtt is None and self._ice is None and not self._candidate_tasks
+                and self._auxiliary_mqtt_task is None
                 and self._command is None and self._command_task is None):
             return
         if self._connected and self._playback_started and not self._stop_incomplete:
@@ -1839,6 +1932,12 @@ class NativeRelayPlaybackSession:
         self._lan_answers_alive = False
         self._mqtt_answers_alive = False
         failures = []
+        if self._auxiliary_mqtt_task is not None:
+            self._auxiliary_mqtt_task.cancel()
+            if await _bounded_cleanup(asyncio.gather(self._auxiliary_mqtt_task, return_exceptions=True)):
+                self._auxiliary_mqtt_task = None
+            else:
+                failures.append("MQTT answer setup cleanup timed out")
         if self._command_task is not None:
             self._command_task.cancel()
             if not await _bounded_cleanup(asyncio.gather(self._command_task, return_exceptions=True)):
@@ -2081,12 +2180,16 @@ class NativeRelayPlaybackSession:
             return
         if transport == "MQTT":
             self._mqtt_answers_alive = False
+            if self._auxiliary_mqtt_task is not None and self._lan_status == "connecting":
+                return
             if self._lan_answers_alive or (
                 self._command is not None and self._command.accepting_signals
             ):
                 return
         else:
             self._lan_answers_alive = False
+            if self._auxiliary_mqtt_task is not None and not self._auxiliary_mqtt_task.done():
+                return
             if self._mqtt_answers_alive or (
                 self._command is not None and self._command.accepting_signals
             ):
@@ -2121,6 +2224,7 @@ class NativeRelayPlaybackSession:
             self._control_decode_failures += 1
             return
         for command in commands:
+            notification = False
             classified = f"{command.high_command}/{command.low_command}"
             if self._download_route is not None and self._stream_id is not None and command.control == 1:
                 if ((command.high_command, command.low_command) == self._download_route
@@ -2165,10 +2269,12 @@ class NativeRelayPlaybackSession:
                     self._download_ready.set()
                 if is_recording_download_complete(command, route=self._download_route, request_id=self._stream_id):
                     self._playback_complete.set()
+                    notification = True
             if (command.high_command, command.low_command) == (10, 0) and len(command.payload) >= 4:
                 # OnCommandPackageRecved splits the first native uint32 into major and minor.
                 version = int.from_bytes(command.payload[:4], "little")
                 self.download_device_version = (version >> 16, version & 0xFFFF)
+                notification = True
                 _LOGGER.debug(
                     "Native camera download version: command=10/0 version=%s "
                     "new_download_supported=%s",
@@ -2185,6 +2291,7 @@ class NativeRelayPlaybackSession:
                 and int.from_bytes(command.payload[4:8], "little", signed=True) == 3
             ):
                 self._playback_complete.set()
+                notification = True
             if command.control == 1 and (command.high_command, command.low_command) in {
                 (7, 0), (7, 4), (7, 6), (7, 21), (100, 20),
             }:
@@ -2232,7 +2339,8 @@ class NativeRelayPlaybackSession:
                 classified,
                 command.payload[:64].hex(),
             )
-            self._put_nowait(self._control_messages, command, "control")
+            if not notification:
+                self._put_nowait(self._control_messages, command, "control")
 
     def _on_media_record(self, record: bytes, receive_key: bytes) -> None:
         try:
@@ -2390,11 +2498,16 @@ class NativeRelayPlaybackSession:
     def _count_media_drop(self, reason: str) -> None:
         self._media_drops[reason] = self._media_drops.get(reason, 0) + 1
 
-    async def _receive_or_transport_failure(self, queue: asyncio.Queue[Any]) -> Any:
+    async def _receive_or_transport_failure(
+        self, queue: asyncio.Queue[Any], predicate: Callable[[Any], bool] | None = None,
+        request_id: int | None = None,
+    ) -> Any:
         failure = self._ended
         if failure is None:
             raise NativeRelayPlaybackError("Native IMM transport is unavailable")
-        receive_task = asyncio.create_task(queue.get())
+        receive_task = asyncio.create_task(
+            queue.get_matching(predicate, request_id) if predicate is not None else queue.get()
+        )
         failure_task = asyncio.ensure_future(asyncio.shield(failure))
         try:
             done, _ = await asyncio.wait(
@@ -2418,7 +2531,11 @@ class NativeRelayPlaybackSession:
             async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
                 while pending:
                     command = await self._receive_or_transport_failure(
-                        self._control_messages
+                        self._control_messages,
+                        lambda command: command.request_id == stream_id
+                        and command.control == 1
+                        and (command.high_command, command.low_command) in pending,
+                        stream_id,
                     )
                     key = command.high_command, command.low_command
                     if (
@@ -2443,7 +2560,11 @@ class NativeRelayPlaybackSession:
             async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
                 while True:
                     command = await self._receive_or_transport_failure(
-                        self._control_messages
+                        self._control_messages,
+                        lambda command: command.request_id == request_id
+                        and command.control == 1
+                        and (command.high_command, command.low_command) == expected,
+                        request_id,
                     )
                     if (
                         command.request_id == request_id
@@ -2480,14 +2601,19 @@ class NativeRelayPlaybackSession:
             return "none"
         return self._video.receive_sequence, self._audio.receive_sequence
 
-    @staticmethod
-    def _put_nowait(queue: asyncio.Queue[Any], value: Any, label: str) -> None:
+    def _put_nowait(self, queue: asyncio.Queue[Any], value: Any, label: str) -> None:
+        if self._ended is not None and self._ended.done():
+            return
         try:
             queue.put_nowait(value)
-        except asyncio.QueueFull as err:
-            raise NativeRelayPlaybackError(
+        except asyncio.QueueFull:
+            failure = NativeRelayPlaybackError(
                 f"Native playback {label} queue is full"
-            ) from err
+            )
+            self._fail_transport(failure)
+            # UDP/KCP callbacks must signal terminal failure, not leak an
+            # exception to the loop while leaving transport readers asleep.
+            return
 
     def _allocate_request_id(self) -> int:
         request_id = self._next_request_id
