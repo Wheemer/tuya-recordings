@@ -58,6 +58,12 @@ Notification entities have [additional requirements](entities-and-services.md).
 
 After setup, **Configure** on the Tuya Recordings integration provides:
 
+- **Pause camera activity and hide panel**: stop recording refreshes, camera
+  sessions and Sync while keeping notification sensors available. The sidebar
+  panel is hidden when all accounts are paused. Turn this option off in
+  **Configure** to bring it back. Frigate and the cameras' own SD recording
+  settings are not changed. The existing configuration switch remains available
+  for automations.
 - **Days to check**: `0` scans up to 31 days and stops after 7 consecutive
   empty days. It does not enumerate the entire SD card. A higher value limits
   the scan to that number of days, up to 31.

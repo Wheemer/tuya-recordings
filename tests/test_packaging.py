@@ -132,14 +132,14 @@ def test_native_implementation_does_not_package_executables():
     ]
 
 
-def test_panel_uses_inline_native_player_and_always_renders_pause_control():
+def test_panel_uses_inline_native_player_without_configuration_pause_control():
     panel = (INTEGRATION / "frontend" / "panel.js").read_text(encoding="utf-8")
     player = (INTEGRATION / "frontend" / "camera-player.js").read_text(
         encoding="utf-8"
     )
 
-    assert 'id="pause-toggle"' in panel
-    assert 'const label = paused ? "Resume" : "Pause"' in panel
+    assert 'id="pause-toggle"' not in panel
+    assert "toggleCameraActivityPause" not in panel
     assert "await this.loadData();" in panel
     assert 'class="clip-player"' in panel
     assert "attachCameraPlayer(video, this.selectedClip" in panel

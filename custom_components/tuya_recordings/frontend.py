@@ -26,9 +26,13 @@ def _asset_revision(frontend_path: Path) -> str:
     return digest.hexdigest()[:16]
 
 
-async def async_register_frontend(hass: HomeAssistant) -> None:
+async def async_register_frontend(hass: HomeAssistant, *, enabled: bool = True) -> None:
     lock = hass.data.setdefault(DOMAIN, {}).setdefault("_frontend_registration_lock", asyncio.Lock())
     async with lock:
+        if not enabled:
+            if hass.data[DOMAIN].pop("_panel_registered", False):
+                ha_frontend.async_remove_panel(hass, FRONTEND_URL_PATH, warn_if_unknown=False)
+            return
         await _async_register_frontend(hass)
 
 

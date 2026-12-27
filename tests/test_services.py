@@ -21,6 +21,56 @@ from custom_components.tuya_recordings.lib.commands import (
 )
 
 
+@pytest.mark.parametrize("states,visible", [
+    ([True], False), ([False], True), ([True, False], True), ([True, True], False), ([], False),
+])
+def test_panel_visibility_tracks_all_loaded_accounts(monkeypatch, states, visible):
+    clients = [TuyaRecordingsClient({"cloud_activity_paused": paused}) for paused in states]
+    hass = SimpleNamespace(data={DOMAIN: {
+        str(index): {"client": client} for index, client in enumerate(clients)
+    }})
+    register = AsyncMock()
+    monkeypatch.setattr(integration, "async_register_frontend", register)
+    asyncio.run(integration.async_update_panel_visibility(hass))
+    register.assert_awaited_once_with(hass, enabled=visible)
+
+
+@pytest.mark.parametrize("before,after", [(False, True), (True, False), (False, False), (True, True)])
+def test_cog_pause_updates_without_unloading_notification_entities(monkeypatch, before, after):
+    client = TuyaRecordingsClient({"cloud_activity_paused": before})
+    cancellation = client._cloud_pause_event
+    entry = SimpleNamespace(entry_id="account", data={},
+                            options={"cloud_activity_paused": after})
+
+    async def executor(func, *args):
+        return func(*args)
+
+    hass = SimpleNamespace(
+        data={DOMAIN: {"account": {"client": client, "entry": entry}}},
+        async_add_executor_job=executor,
+        config_entries=SimpleNamespace(async_unload_platforms=AsyncMock(),
+                                       async_forward_entry_setups=AsyncMock()),
+    )
+    pause, resume, register = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(integration, "async_pause_camera_work", pause)
+    monkeypatch.setattr(integration, "async_resume_camera_work", resume)
+    monkeypatch.setattr(integration, "async_register_frontend", register)
+    monkeypatch.setattr(integration, "async_refresh_storage_repairs", AsyncMock())
+    monkeypatch.setattr(integration, "_async_schedule_media_sync", Mock())
+    monkeypatch.setattr(integration, "async_dispatcher_send", Mock())
+    asyncio.run(integration._async_update_options(hass, entry))
+    assert client.cloud_activity_paused is after
+    if after:
+        pause.assert_awaited_once_with(hass, "account")
+        assert cancellation.is_set()
+    else:
+        pause.assert_not_called()
+    assert resume.await_count == int(before and not after)
+    register.assert_awaited_once_with(hass, enabled=not after)
+    hass.config_entries.async_unload_platforms.assert_not_called()
+    hass.config_entries.async_forward_entry_setups.assert_not_called()
+
+
 def test_cache_timer_joins_bounded_backfill_before_downloads(monkeypatch):
     client = TuyaRecordingsClient({"media_sync_enabled": True})
     entry = SimpleNamespace(entry_id="entry")
@@ -366,6 +416,7 @@ def test_official_tuya_camera_device_ids_come_from_tuya_camera_entities():
 
 
 def test_setup_prefers_persisted_native_app_camera_inventory(monkeypatch, tmp_path):
+    monkeypatch.setattr(integration, "async_update_panel_visibility", AsyncMock())
     monkeypatch.setattr(integration, "StorageRepairMonitor", Mock())
     binary = "/custom ffmpeg/bin/ffmpeg"
     monkeypatch.setattr(integration, "get_ffmpeg_manager", lambda hass: SimpleNamespace(binary=binary))

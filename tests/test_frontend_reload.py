@@ -1,8 +1,32 @@
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 from custom_components.tuya_recordings import frontend
+
+
+def test_paused_panel_is_removed_and_resume_reuses_static_assets(monkeypatch):
+    panel = AsyncMock()
+    remove = Mock()
+    static = AsyncMock()
+    hass = SimpleNamespace(data={}, http=SimpleNamespace(async_register_static_paths=static))
+    monkeypatch.setattr(frontend.panel_custom, "async_register_panel", panel)
+    monkeypatch.setattr(frontend.ha_frontend, "async_remove_panel", remove)
+
+    async def lifecycle():
+        await frontend.async_register_frontend(hass, enabled=False)
+        panel.assert_not_called()
+        await frontend.async_register_frontend(hass)
+        await frontend.async_register_frontend(hass, enabled=False)
+        await frontend.async_register_frontend(hass, enabled=False)
+        assert not hass.data[frontend.DOMAIN].get("_panel_registered")
+        await frontend.async_register_frontend(hass)
+
+    asyncio.run(lifecycle())
+    remove.assert_called_once_with(hass, frontend.FRONTEND_URL_PATH, warn_if_unknown=False)
+    assert panel.await_count == 2
+    assert static.await_count == 1
 
 
 def test_panel_reload_does_not_register_static_route_twice(monkeypatch):

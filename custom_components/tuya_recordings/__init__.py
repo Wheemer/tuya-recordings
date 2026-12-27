@@ -246,7 +246,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
     _async_register_services(hass)
     _async_register_views(hass)
-    await async_register_frontend(hass)
+    await async_update_panel_visibility(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     monitor = StorageRepairMonitor(hass, entry.entry_id, client)
     hass.data[DOMAIN][entry.entry_id][STORAGE_REPAIRS] = monitor
@@ -333,12 +333,23 @@ async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None
     if not isinstance(entry_data, dict) or not isinstance(entry_data.get("client"), TuyaRecordingsClient):
         return
     client: TuyaRecordingsClient = entry_data["client"]
+    was_paused = client.cloud_activity_paused
     await hass.async_add_executor_job(client.update_options, _entry_runtime_data(entry))
     await async_refresh_storage_repairs(entry_data)
     _async_schedule_media_sync(hass, entry)
     if client.cloud_activity_paused:
         await async_pause_camera_work(hass, entry.entry_id)
+    elif was_paused:
+        await async_resume_camera_work(hass, entry.entry_id)
+    await async_update_panel_visibility(hass)
     async_dispatcher_send(hass, SIGNAL_RECORDINGS_UPDATED, entry.entry_id)
+
+
+async def async_update_panel_visibility(hass: HomeAssistant) -> None:
+    """Keep the shared panel available only while an account is active."""
+    await async_register_frontend(hass, enabled=any(
+        not item["client"].cloud_activity_paused for item in _configured_entries(hass)
+    ))
 
 
 async def async_pause_camera_work(hass: HomeAssistant, entry_id: str) -> None:
@@ -393,6 +404,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 _LOGGER.error("Tuya Recordings unload is waiting for cancelled camera work to finish")
                 return False
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    if _configured_entries(hass):
+        await async_update_panel_visibility(hass)
     if not _configured_entries(hass):
         hass.services.async_remove(DOMAIN, SERVICE_REFRESH)
         hass.services.async_remove(DOMAIN, SERVICE_CLEAR_CACHE)
