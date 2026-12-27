@@ -4,6 +4,7 @@
 
 - Fix native Media Sync download reception by following the APK's ordered download stream and per-record transport decoding.
 - Apply the camera's download codec setup for HEVC video and 16-bit PCM audio without transcoding.
+- Avoid large-frame Sync timeouts caused by slow keyframe scanning, without extending camera deadlines.
 - Handle native download frames larger than 1 MiB, bounded at 8 MiB, and improve download diagnostics.
 - Complete connection metadata during setup and reauthorization, and correct legacy MQTT SD-status fallback while preserving LAN-first routing and battery safety.
 - Update bundled Video.js to 10.10.0, vis-timeline to 8.6.1, TinyTuya to 1.22.0, and development dependencies. Fix release-note automation after the Release Drafter update.

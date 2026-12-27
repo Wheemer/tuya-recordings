@@ -105,19 +105,15 @@ def _is_annex_b(payload: bytes) -> bool:
 
 
 def _has_random_access(payload: bytes, *, hevc: bool) -> bool:
-    offset = 0
-    while offset < len(payload) - 4:
-        if payload[offset : offset + 3] == b"\x00\x00\x01":
-            nal = offset + 3
-        elif payload[offset : offset + 4] == b"\x00\x00\x00\x01":
-            nal = offset + 4
-        else:
-            offset += 1
-            continue
+    # The three-byte prefix also finds the tail of a four-byte start code.
+    # Search in C instead of walking megabyte-sized slice payloads in Python.
+    offset = payload.find(b"\x00\x00\x01")
+    while offset >= 0:
+        nal = offset + 3
         if nal < len(payload):
             if hevc and nal + 1 < len(payload) and 16 <= (payload[nal] >> 1) & 0x3F <= 21:
                 return True
             if not hevc and payload[nal] & 0x1F == 5:
                 return True
-        offset = nal + 1
+        offset = payload.find(b"\x00\x00\x01", nal + 1)
     return False
