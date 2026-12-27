@@ -86,6 +86,7 @@ class KcpConversation:
         self._expected_fragment: int | None = None
         self._retransmit_task: asyncio.Task[None] | None = None
         self._handler: Callable[[bytes], None] | None = None
+        self._receive_stream = False
         self._pending_messages: list[bytes] = []
         self._closed = False
         self._remote_window = _RECEIVE_WINDOW
@@ -101,6 +102,26 @@ class KcpConversation:
         pending, self._pending_messages = self._pending_messages, []
         for message in pending:
             handler(message)
+
+    def set_stream_handler(self, handler: Callable[[bytes], None] | None) -> None:
+        """Deliver ordered segments like the native download byte-stream reader."""
+        if self._fragments:
+            raise RuntimeError("Cannot switch an incomplete KCP message to stream mode")
+        self._receive_stream = True
+        self.set_message_handler(handler)
+
+    @property
+    def diagnostics(self) -> str:
+        return (f"next={self._next_receive_sequence}, buffered_segments={len(self._received)}, "
+                f"stream={self._receive_stream}, pending_messages={len(self._pending_messages)}")
+
+    def _deliver(self, message: bytes) -> None:
+        if not message:
+            return
+        if self._handler is not None:
+            self._handler(message)
+        elif len(self._pending_messages) < _PENDING_MESSAGE_LIMIT:
+            self._pending_messages.append(message)
 
     @property
     def closed(self) -> bool:
@@ -176,6 +197,12 @@ class KcpConversation:
 
         while (nxt := self._received.pop(self._next_receive_sequence, None)) is not None:
             self._next_receive_sequence = (self._next_receive_sequence + 1) & 0xFFFFFFFF
+            if self._receive_stream:
+                if len(nxt.data) > self._max_message_bytes:
+                    self.close()
+                    raise RuntimeError("KCP stream segment exceeds receive limit")
+                self._deliver(nxt.data)
+                continue
             if self._expected_fragment is not None and nxt.fragment != self._expected_fragment:
                 self.close()
                 raise RuntimeError("KCP fragment countdown is invalid")
@@ -189,15 +216,7 @@ class KcpConversation:
                 message = b"".join(self._fragments)
                 self._fragments = []
                 self._fragment_bytes = 0
-                if not message:
-                    continue
-                if self._handler is not None:
-                    self._handler(message)
-                elif len(self._pending_messages) < _PENDING_MESSAGE_LIMIT:
-                    # Relay media can arrive between conversation discovery and
-                    # handler installation. Preserve those opening messages so
-                    # an H.264 FU-A frame does not begin on a continuation packet.
-                    self._pending_messages.append(message)
+                self._deliver(message)
 
     def flush_pending(self) -> None:
         """Copy unacknowledged segments onto a newly attached transport."""

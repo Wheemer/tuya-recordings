@@ -11,6 +11,7 @@ from .native_playback_stream import NativePlaybackStreamFrame
 
 NATIVE_CODEC_H264 = 1
 NATIVE_CODEC_AAC = 4
+NATIVE_CODEC_PCM = 129
 NATIVE_CODEC_G711U = 133
 NATIVE_CODEC_G711A = 132
 NATIVE_CODEC_PCM_S16LE = 0xFFFE
@@ -36,6 +37,10 @@ def playback_stream_frame(frame: NativePlaybackStreamFrame) -> NativePlaybackFra
         if codec_info is None:
             raise NativeRelayMediaError("Native audio packet has no codec information")
         codec_id = codec_info.codec
+        if codec_id == NATIVE_CODEC_PCM:
+            if codec_info.bit_width != 16:
+                raise NativeRelayMediaError("Native PCM audio requires 16-bit samples")
+            codec_id = NATIVE_CODEC_PCM_S16LE
         if codec_id not in {
             NATIVE_CODEC_AAC,
             NATIVE_CODEC_G711U,
@@ -100,19 +105,15 @@ def _is_annex_b(payload: bytes) -> bool:
 
 
 def _has_random_access(payload: bytes, *, hevc: bool) -> bool:
-    offset = 0
-    while offset < len(payload) - 4:
-        if payload[offset : offset + 3] == b"\x00\x00\x01":
-            nal = offset + 3
-        elif payload[offset : offset + 4] == b"\x00\x00\x00\x01":
-            nal = offset + 4
-        else:
-            offset += 1
-            continue
+    # The three-byte prefix also finds the tail of a four-byte start code.
+    # Search in C instead of walking megabyte-sized slice payloads in Python.
+    offset = payload.find(b"\x00\x00\x01")
+    while offset >= 0:
+        nal = offset + 3
         if nal < len(payload):
             if hevc and nal + 1 < len(payload) and 16 <= (payload[nal] >> 1) & 0x3F <= 21:
                 return True
             if not hevc and payload[nal] & 0x1F == 5:
                 return True
-        offset = nal + 1
+        offset = payload.find(b"\x00\x00\x01", nal + 1)
     return False
