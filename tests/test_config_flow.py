@@ -124,6 +124,49 @@ def test_saved_options_override_setup_choices():
     assert _options_schema(entry)({})["media_sync_enabled"] is False
 
 
+@pytest.mark.parametrize("paused", [False, True])
+def test_options_preserve_camera_pause_and_allow_resuming(paused):
+    entry = SimpleNamespace(data={"cloud_activity_paused": not paused},
+                            options={"cloud_activity_paused": paused})
+    assert _options_schema(entry)({})["cloud_activity_paused"] is paused
+    assert _options_schema(entry, {"cloud_activity_paused": not paused})({})["cloud_activity_paused"] is not paused
+
+
+@pytest.mark.parametrize("data,options,expected", [
+    ({}, {}, False),
+    ({"cloud_activity_paused": True}, {}, True),
+    ({"cloud_activity_paused": False}, {}, False),
+    ({"cloud_activity_paused": True}, {"cloud_activity_paused": False}, False),
+    ({"cloud_activity_paused": False}, {"cloud_activity_paused": True}, True),
+])
+def test_cog_preserves_previous_pause_setting_when_saving_other_options(data, options, expected):
+    entry = SimpleNamespace(data=data, options=options)
+    result = _options_schema(entry, {"lookback_days": 7})({})
+    assert result["cloud_activity_paused"] is expected
+    assert entry.data == data
+    assert entry.options == options
+
+
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("paused", [False, True])
+def test_pause_option_keeps_saved_sync_and_cache_preferences(sync, paused):
+    saved = {
+        "media_sync_enabled": sync,
+        "media_sync_hours": 48,
+        "media_retention_hours": 168,
+        "media_storage_path": "/media/camera_backup",
+        "catalog_sync_minutes": 45,
+        "cloud_activity_paused": not paused,
+    }
+    entry = SimpleNamespace(data={}, options=saved)
+    result = _options_schema(entry, {"cloud_activity_paused": paused})({})
+    assert result["cloud_activity_paused"] is paused
+    for key, value in saved.items():
+        if key != "cloud_activity_paused":
+            assert result[key] == value
+    assert entry.options == saved
+
+
 def test_retention_option_is_independent_and_preserves_legacy_window():
     entry = SimpleNamespace(data={CONF_MEDIA_SYNC_HOURS: 48}, options={})
     assert _options_schema(entry)({})[CONF_MEDIA_RETENTION_HOURS] == 48

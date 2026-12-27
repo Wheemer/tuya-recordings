@@ -18,6 +18,7 @@ from .const import (
     CONF_ALERT_RESET_SECONDS,
     CONF_APP_PROFILE,
     CONF_CATALOG_SYNC_MINUTES,
+    CONF_CLOUD_ACTIVITY_PAUSED,
     CONF_CAMERA_ORDER,
     CONF_DEVICE_INVENTORY,
     CONF_DEVICE_WAKE_CAPABILITIES,
@@ -414,6 +415,11 @@ def _options_schema(
     )
     return vol.Schema(
         {
+            vol.Required(
+                CONF_CLOUD_ACTIVITY_PAUSED,
+                default=user_input.get(CONF_CLOUD_ACTIVITY_PAUSED,
+                    options.get(CONF_CLOUD_ACTIVITY_PAUSED, data.get(CONF_CLOUD_ACTIVITY_PAUSED, False))),
+            ): selector.BooleanSelector(),
             vol.Required(
                 CONF_LOOKBACK_DAYS, default=lookback_days
             ): selector.NumberSelector(

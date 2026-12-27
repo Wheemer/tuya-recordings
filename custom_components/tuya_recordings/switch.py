@@ -4,6 +4,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -23,7 +24,7 @@ from .const import (
     MANUFACTURER,
     NAME,
 )
-from . import async_pause_camera_work, async_resume_camera_work
+from . import async_pause_camera_work, async_resume_camera_work, async_update_panel_visibility
 
 
 async def async_setup_entry(
@@ -62,6 +63,7 @@ class TuyaRecordingsCameraPauseSwitch(SwitchEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Pause camera activity"
+    _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:camera-off-outline"
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -127,6 +129,7 @@ class TuyaRecordingsCameraPauseSwitch(SwitchEntity):
             await async_pause_camera_work(self.hass, self.entry.entry_id)
         else:
             await async_resume_camera_work(self.hass, self.entry.entry_id)
+        await async_update_panel_visibility(self.hass)
         self.async_write_ha_state()
 
 

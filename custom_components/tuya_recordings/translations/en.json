@@ -51,8 +51,9 @@
     "step": {
       "init": {
         "title": "Tuya Recordings options",
-        "description": "The SD-card catalog updates automatically. When pre-cache recordings is enabled, cached clips receive local thumbnails. Use the master pause switch to suspend camera activity. Full-video caching is optional.",
+        "description": "The SD-card catalog updates automatically. Pause camera activity to stop recording access and hide the panel while keeping notification sensors available. Full-video caching is optional.",
         "data": {
+          "cloud_activity_paused": "Pause camera activity and hide panel",
           "lookback_days": "Days to check (0 = automatic)",
           "camera_order": "Camera order",
           "catalog_sync_minutes": "Background catalog interval (minutes)",
@@ -64,6 +65,7 @@
           "media_storage_path": "Private video storage path"
         },
         "data_description": {
+          "cloud_activity_paused": "Stop camera sessions, recording refreshes and Sync, and hide the panel when all accounts are paused. Notification sensors stay available. Turn this off here to restore the panel. Frigate and camera SD recording settings are not changed.",
           "lookback_days": "Use 0 to scan up to 31 days, stopping after 7 consecutive empty days. This does not enumerate the entire SD card.",
           "camera_order": "Cameras appear in this order; the first is selected when opening the panel. Unlisted cameras follow afterward. Leave empty for automatic ordering. Manual camera selection is preserved during use.",
           "catalog_sync_minutes": "How often to refresh SD-card recording lists while local video caching is off. Playback pauses this work automatically. Use a longer interval for cameras that permit only one P2P session.",

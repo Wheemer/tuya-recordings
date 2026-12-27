@@ -26,7 +26,6 @@ class TuyaRecordingsPanel extends HTMLElement {
     this.playbackOffset = 0;
     this.playbackPaused = false;
     this.autoplaySelectedClip = false;
-    this.pauseToggling = false;
     this.pauseStateOverride = null;
     this.idleRefreshTimer = null;
     this.catalogRefreshTimer = null;
@@ -530,24 +529,6 @@ class TuyaRecordingsPanel extends HTMLElement {
         .page-heading > ha-icon { color: var(--recordings-accent); --mdc-icon-size: 26px; }
         h1 { font-size: 20px; line-height: 1.2; font-weight: 600; margin: 0; letter-spacing: 0; }
         .page-heading p { margin: 1px 0 0; font-size: 12px; color: var(--secondary-text-color); }
-        .pause-toggle {
-          height: 44px;
-          flex: 0 0 auto;
-          border: 1px solid var(--recordings-accent);
-          background: var(--card-background-color);
-          color: var(--recordings-accent);
-          font-weight: 500;
-          white-space: nowrap;
-        }
-        .pause-toggle[aria-pressed="true"],
-        .pause-toggle:hover {
-          background: var(--recordings-accent);
-          color: #fff;
-        }
-        .pause-toggle ha-icon {
-          color: currentColor;
-          --mdc-icon-size: 20px;
-        }
         .toolbar {
           display: grid;
           grid-template-columns: minmax(180px, 260px) minmax(150px, 220px) 1fr auto;
@@ -815,13 +796,6 @@ class TuyaRecordingsPanel extends HTMLElement {
             align-items: stretch;
             gap: 12px;
           }
-          .pause-toggle {
-            width: 44px;
-            padding: 0;
-          }
-          .pause-toggle .pause-label {
-            display: none;
-          }
           .toolbar {
             grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
             gap: 12px 8px;
@@ -866,7 +840,6 @@ class TuyaRecordingsPanel extends HTMLElement {
       <div class="page">
         <div class="heading-row">
           <header class="page-heading"><ha-icon icon="mdi:cctv"></ha-icon><div><h1>Tuya Recordings</h1><p>SD card recordings</p></div></header>
-          ${this.renderPauseToggle()}
         </div>
         ${this.renderStats(this.data?.stats)}<div class="toolbar">
           ${(this.data?.accounts?.length || 0) > 1 ? `<label>Account<select id="account">${this.data.accounts.map(account => `<option value="${this.escape(account.entry_id)}" ${account.entry_id === this.selectedAccount ? "selected" : ""}>${this.escape(account.name)}</option>`).join("")}</select></label>` : ""}
@@ -1287,18 +1260,6 @@ class TuyaRecordingsPanel extends HTMLElement {
     return data;
   }
 
-  renderPauseToggle() {
-    if (!this.data?.stats?.cache_only) return "";
-    const paused = this.cameraActivityPaused;
-    const available = this.pauseEntityAvailable;
-    const label = paused ? "Resume" : "Pause";
-    const title = paused ? "Resume Tuya Recordings camera activity" : "Pause Tuya Recordings camera activity";
-    return `<button id="pause-toggle" class="pause-toggle" type="button" title="${this.escape(title)}" aria-label="${this.escape(title)}" aria-pressed="${paused ? "true" : "false"}" ${!available || this.pauseToggling ? "disabled" : ""}>
-      <ha-icon icon="${paused ? "mdi:camera-off-outline" : "mdi:camera-outline"}"></ha-icon>
-      <span class="pause-label">${this.escape(label)}</span>
-    </button>`;
-  }
-
   renderClip(clip) {
     const blocked = {deleted: "Deleted locally", expired: "Outside retention period", outside_download_window: "Outside download window", download_failed: "Download failed; retry scheduled", deferred: "Download deferred: camera cooldown"}[clip.local_status];
     const pending = Boolean(this.data?.stats?.cache_only && !clip.cached && !blocked);
@@ -1457,7 +1418,6 @@ class TuyaRecordingsPanel extends HTMLElement {
       if (!preservePlayback) this.stopPlayback();
       this.loadData({preservePlayback});
     });
-    this.shadowRoot.getElementById("pause-toggle")?.addEventListener("click", () => this.toggleCameraActivityPause());
     this.shadowRoot.getElementById("timeline-play")?.addEventListener("click", async () => {
       const time = this.timeline?.getTime?.();
       if (!Number.isFinite(time)) return;
@@ -2149,36 +2109,8 @@ class TuyaRecordingsPanel extends HTMLElement {
     return this._hass?.states?.[this.pauseEntityId];
   }
 
-  get pauseEntityAvailable() {
-    const state = this.pauseEntity?.state;
-    return state === "on" || state === "off";
-  }
-
   get cameraActivityPaused() {
     return (this.pauseStateOverride || this.pauseEntity?.state) === "on";
-  }
-
-  async toggleCameraActivityPause() {
-    if (!this._hass || !this.pauseEntityAvailable || this.pauseToggling) return;
-    const targetPaused = !this.cameraActivityPaused;
-    this.pauseToggling = true;
-    this.pauseStateOverride = targetPaused ? "on" : "off";
-    this.render();
-    try {
-      await this._hass.callService("switch", targetPaused ? "turn_on" : "turn_off", {
-        entity_id: this.pauseEntityId,
-      });
-      if (targetPaused) {
-        this.stopPlayback();
-      }
-      await this.loadData();
-    } catch (error) {
-      this.pauseStateOverride = null;
-      this.error = `Could not update camera activity pause: ${error?.message || error || "unknown error"}`;
-    } finally {
-      this.pauseToggling = false;
-      this.render();
-    }
   }
 
   formatClipTime(clip) {

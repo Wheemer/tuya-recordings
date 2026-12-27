@@ -145,11 +145,8 @@ def main() -> None:
                           const onDemandCacheOnly = panelRequests.at(-1).includes('cache_only=1');
                           panel.data.on_demand = false;
                           const root = panel.shadowRoot;
-                          const pauseBefore = root.querySelector('#pause-toggle').textContent.trim();
-                          root.querySelector('#pause-toggle').click();
-                          await new Promise(resolve => setTimeout(resolve, 0));
-                          const pauseAfter = root.querySelector('#pause-toggle').textContent.trim();
-                          return {pauseBefore, pauseAfter, services, idleRefreshCalls, playbackRefreshCalls,
+                          const pauseToggle = Boolean(root.querySelector('#pause-toggle'));
+                          return {pauseToggle, services, idleRefreshCalls, playbackRefreshCalls,
                             onDemandRefreshCalls, onDemandCacheOnly};
                         }""",
                         {"base": f"http://127.0.0.1:{server.server_port}"},
@@ -242,9 +239,8 @@ def main() -> None:
                       return root.querySelector('[role=status]')?.textContent.includes('Playback unavailable')
                         && cachedDebug.some(event => event.detail?.phase === 'media-error');
                     }""", timeout=5000)
-                    assert report["pauseBefore"] == "Pause"
-                    assert report["pauseAfter"] == "Resume"
-                    assert report["services"][0]["service"] == "turn_on"
+                    assert report["pauseToggle"] is False
+                    assert report["services"] == []
                     assert report["idleRefreshCalls"] == 1
                     assert report["playbackRefreshCalls"] == 1
                     assert report["onDemandRefreshCalls"] == 2
