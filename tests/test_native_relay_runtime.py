@@ -2380,6 +2380,35 @@ def test_interactive_timeline_collapses_rapid_seeks_to_the_latest_position():
     assert playback.stop_count == 1
 
 
+def test_dedicated_native_download_falls_back_to_sd_playback(caplog):
+    class DedicatedThenPlayback(Playback):
+        download_device_version = (1, 2)
+
+        async def start_download(self, **kwargs):
+            raise NativeRecordingMediaStall("dedicated download stalled")
+
+    playback = DedicatedThenPlayback()
+    runtime = NativeRelayRuntimeSession(
+        replace(
+            camera_config(),
+            skill=json.dumps({"localStorage": 33554432 | 2}),
+        ),
+        app_session=APP_SESSION,
+    )
+    request = NativePlaybackRequest(
+        start=100,
+        end=110,
+        media_format=NativeMediaFormat.RAW_PACKETS,
+        native_download=True,
+    )
+    events = []
+    with caplog.at_level("WARNING"):
+        asyncio.run(runtime._stream_connected(playback, request, events.append))
+    assert playback.start_calls
+    assert "retrying via SD playback" in caplog.text
+    assert events[-1]["payload"]["type"] == "finished"
+
+
 def test_playback_is_not_announced_when_camera_rejects_start():
     events = []
 
