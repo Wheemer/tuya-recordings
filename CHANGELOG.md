@@ -1,5 +1,9 @@
 # Changelog
 
+## Tuya Recordings v0.4.24 (2027-01-01)
+
+- Fall back to APK SD playback when the dedicated native download route (`100/8`) stalls, times out, or never completes, so Media Sync can still save clips on cameras such as the LSC PTZ dual-band indoor model.
+
 ## Tuya Recordings v0.4.23 (2026-12-26)
 
 - Fix native Media Sync download reception by following the APK's ordered download stream and per-record transport decoding.

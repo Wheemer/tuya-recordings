@@ -24,7 +24,10 @@ from .native_media_crypto import (
 )
 from .native_relay_media import playback_stream_frame
 from .native_relay_playback import (
-    NativePlaybackCompleted, NativeRelayPlaybackSession, WAKE_SLOT_TIMEOUT_SECONDS,
+    NativePlaybackCompleted,
+    NativeRelayPlaybackError,
+    NativeRelayPlaybackSession,
+    WAKE_SLOT_TIMEOUT_SECONDS,
 )
 from .native_session import NativeCameraSessionConfig, NativePlaybackRequest
 from .native_thumbnail import NativeThumbnailReady
@@ -1146,37 +1149,63 @@ class NativeRelayRuntimeSession:
                 self.config.native_download_supported, download_version, request.encrypted,
                 "dedicated_download" if download else "sd_playback",
             )
+        dedicated_route = download
+        use_dedicated = download
         try:
-            operation = (
-                playback.start_download(start=request.start, end=request.end, extended=request.encrypted)
-                if download else playback.start(
-                    start=request.start,
-                    end=request.end,
-                    play_time=request.position,
-                    encrypted=request.encrypted,
-                    fragments_json=request.fragments_json,
-                    play_mode_supported=request.play_mode_supported,
-                )
-            )
-            await self._wait_cancelable(
-                operation,
-                timeout=self.signaling_timeout + 15,
-            )
-            started = True
-            # Do not expose a browser stream until the camera has accepted the
-            # APK playback command. A signed URL or an open transport is not a
-            # started playback session.
-            sink.started(
-                {"transport": "tuya-imm-simple", "audio": True, "video": True}
-            )
-            await self._receive_media(
-                playback,
-                sink,
-                request,
-                playback_secrets=playback_secrets,
-                recording_uuid=request.encryption_uuid,
-                require_completion=download,
-            )
+            while True:
+                try:
+                    operation = (
+                        playback.start_download(
+                            start=request.start,
+                            end=request.end,
+                            extended=request.encrypted,
+                        )
+                        if use_dedicated
+                        else playback.start(
+                            start=request.start,
+                            end=request.end,
+                            play_time=request.position,
+                            encrypted=request.encrypted,
+                            fragments_json=request.fragments_json,
+                            play_mode_supported=request.play_mode_supported,
+                        )
+                    )
+                    await self._wait_cancelable(
+                        operation,
+                        timeout=self.signaling_timeout + 15,
+                    )
+                    started = True
+                    # Do not expose a browser stream until the camera has accepted the
+                    # APK playback command. A signed URL or an open transport is not a
+                    # started playback session.
+                    sink.started(
+                        {"transport": "tuya-imm-simple", "audio": True, "video": True}
+                    )
+                    await self._receive_media(
+                        playback,
+                        sink,
+                        request,
+                        playback_secrets=playback_secrets,
+                        recording_uuid=request.encryption_uuid,
+                        require_completion=use_dedicated,
+                    )
+                    break
+                except (NativeRelayRuntimeError, NativeRelayPlaybackError) as err:
+                    if not (dedicated_route and use_dedicated):
+                        raise
+                    _LOGGER.warning(
+                        "Dedicated native download failed for %s %s..%s; "
+                        "retrying via SD playback: %s",
+                        self.config.dev_id,
+                        request.start,
+                        request.end,
+                        err,
+                    )
+                    if started:
+                        with suppress(Exception):
+                            await asyncio.wait_for(playback.stop(), timeout=5)
+                        started = False
+                    use_dedicated = False
         except NativeThumbnailReady:
             return
         finally:
