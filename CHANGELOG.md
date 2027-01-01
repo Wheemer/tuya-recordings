@@ -3,6 +3,10 @@
 ## Tuya Recordings v0.4.24 (2027-01-01)
 
 - Fall back to APK SD playback when the dedicated native download route (`100/8`) stalls, times out, or never completes, so Media Sync can still save clips on cameras such as the LSC PTZ dual-band indoor model.
+- Add camera pause configuration and hide the timeline panel while paused.
+- Fix native download KCP transport-control routing on the shared relay session.
+- Improve integration lifecycle, media buffering, storage layout, and panel responsiveness.
+- Update bundled vis-timeline to 8.8.0.
 
 ## Tuya Recordings v0.4.23 (2026-12-26)
 
