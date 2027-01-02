@@ -1,6 +1,6 @@
 # Changelog
 
-## Tuya Recordings v0.4.25 (2027-01-02)
+## Tuya Recordings v0.4.24-2 (2027-01-02)
 
 - Keep the native IMM/P2P session open when a dedicated SD download (`100/8`) fails, then retry the clip through APK SD playback. This fixes Media Sync fallback failing immediately with `Native IMM transport closed` on affected cameras such as SwitchBot.
 - Mirror the Smart Life APK's `StopPlayBackDownload` cancel command and cleanup sequence for incomplete dedicated downloads.
