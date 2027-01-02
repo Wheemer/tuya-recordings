@@ -1,10 +1,9 @@
 # Changelog
 
-## Tuya Recordings v0.4.24 (2027-01-01)
+## Tuya Recordings v0.4.24 (2027-01-02)
 
-- Keep the native IMM/P2P session open when a dedicated SD download (`100/8`) fails, then retry the clip through APK SD playback. This fixes Media Sync fallback failing immediately with `Native IMM transport closed` on affected cameras such as SwitchBot.
-- Mirror the Smart Life APK's `StopPlayBackDownload` cancel command and cleanup sequence for incomplete dedicated downloads.
-- Fall back to APK SD playback when the dedicated native download route (`100/8`) stalls, times out, or never completes, so Media Sync can still save clips on cameras such as the LSC PTZ dual-band indoor model.
+- Fix Media Sync when a dedicated download fails partway through: cancel the stuck download without dropping the camera session, then retry the clip with standard SD playback.
+- Fall back to SD playback when dedicated download stalls or times out, so recordings can still sync on cameras that never complete the fast download path.
 - Add camera pause configuration and hide the timeline panel while paused.
 - Fix native download KCP transport-control routing on the shared relay session.
 - Improve integration lifecycle, media buffering, storage layout, and panel responsiveness.
