@@ -2,7 +2,7 @@
 
 ## Tuya Recordings v0.4.24 (2027-01-02)
 
-- Fix Media Sync when a dedicated download fails partway through: cancel the stuck download without dropping the camera session, then retry the clip with standard SD playback.
+- Includes the Media Sync fallback cleanup fix from the v0.4.24-1 pre-release.
 
 ## Tuya Recordings v0.4.24-1 pre-release (2027-01-02)
 
