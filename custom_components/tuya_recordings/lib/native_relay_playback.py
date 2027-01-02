@@ -81,6 +81,7 @@ from .native_simple import (
     encode_paged_catalog_request,
     encode_recording_month_request,
     encode_recording_download,
+    encode_recording_download_stop,
     is_recording_download_complete,
     recording_download_audio_format,
     decode_recording_month_reply,
@@ -1763,6 +1764,7 @@ class NativeRelayPlaybackSession:
             extended=extended,
         )
         self._allocate_request_id()
+        self._task_id = self._next_task_id
         self._next_task_id += 1
         self._reset_media_state()
         self._stream_id = stream_id
@@ -1855,21 +1857,48 @@ class NativeRelayPlaybackSession:
                     task.cancel()
             await asyncio.gather(receive, complete, return_exceptions=True)
 
+    async def _stop_recording_download(self, *, wait: bool) -> None:
+        """Mirror APK stopPlayBackDownload without tearing down the IMM session."""
+        route = self._download_route
+        stream_id = self._stream_id
+        task_id = stream_id >> 16 if stream_id is not None else None
+        if self._session is not None:
+            self._session.conversation(3).set_message_handler(None)
+        if wait and route is not None and route[0] == 100 and task_id is not None:
+            request_id = playback_stream_id(
+                task_id=task_id,
+                request_id=self._allocate_request_id(),
+            )
+            self._send_control(
+                encode_recording_download_stop(request_id=request_id, task_id=task_id)
+            )
+            if stream_id is not None:
+                with suppress(asyncio.TimeoutError, NativeRelayPlaybackError):
+                    async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
+                        await self._receive_or_transport_failure(
+                            self._control_messages,
+                            lambda command: (
+                                (command.high_command, command.low_command) == route
+                                and command.request_id >> 16 == stream_id >> 16
+                            ),
+                            stream_id,
+                        )
+        self._download_parser = None
+        self._download_channel = None
+        self._download_route = None
+        self._download_ready = asyncio.Event()
+        self._playback_started = False
+        self._stream_id = None
+        self._playback_complete = asyncio.Event()
+        self._media_frames = _PayloadQueue(_MEDIA_QUEUE_LIMIT, _MEDIA_QUEUE_BYTES)
+
     async def stop(self) -> None:
         """Stop active SD playback using the native SDK's ordered commands."""
         if not self._playback_started:
             return
         if self._download_route is not None:
             completed = self._playback_complete.is_set()
-            if self._session is not None:
-                self._session.conversation(3).set_message_handler(None)
-            self._download_parser = None
-            self._download_channel = None
-            self._download_route = None
-            self._playback_started = False
-            self._stream_id = None
-            if not completed:
-                await self.close()
+            await self._stop_recording_download(wait=not completed)
             return
         if self._stop_incomplete:
             raise NativeRelayPlaybackError("Previous playback stop did not complete; close the transport")

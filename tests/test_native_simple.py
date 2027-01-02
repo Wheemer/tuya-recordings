@@ -23,6 +23,7 @@ from custom_components.tuya_recordings.lib.native_simple import (
     encode_preview_stop,
     encode_thumbnail_request,
     playback_stream_id,
+    encode_recording_download_stop,
 )
 
 
@@ -496,3 +497,15 @@ def test_rejects_truncated_apk_v1_binary_catalog():
 def test_rejects_invalid_playback_stream_ids(task_id, request_id):
     with pytest.raises(NativeSimpleError):
         playback_stream_id(task_id=task_id, request_id=request_id)
+
+def test_recording_download_stop_matches_apk_payload():
+    command = encode_recording_download_stop(request_id=0x20003, task_id=2)
+    assert len(command) >= 72
+    _, request_id, _, high, low, length = struct.unpack("<IIIHHI", command[:20])
+    assert request_id == 0x20003
+    assert (high, low) == (100, 8)
+    assert length == 52
+    payload = command[20:20 + length]
+    assert struct.unpack("<2I", payload[:8]) == (2, 4)
+    assert payload[8:] == b"\x00" * 44
+

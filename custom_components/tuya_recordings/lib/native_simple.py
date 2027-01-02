@@ -319,6 +319,19 @@ def encode_recording_download(
     return route, _command(request_id, 0, *route, bytes(payload))
 
 
+def encode_recording_download_stop(*, request_id: int, task_id: int) -> bytes:
+    """Encode APK StopPlayBackDownload (ThingCameraSimple, command 100/8, 52 bytes)."""
+    _uint32("request_id", request_id)
+    _uint16("task_id", task_id)
+    if task_id <= 0 or task_id > 0xFFFF:
+        raise NativeSimpleError("Download task id is invalid")
+    # libThingCameraSDK.so StopPlayBackDownload zero-fills 52 bytes then sets
+    # task_id at offset 0 and operation=4 at offset 4 before AsyncSendCommand.
+    payload = bytearray(52)
+    struct.pack_into("<2I", payload, 0, task_id, 4)
+    return _command(request_id, 0, 100, 8, bytes(payload))
+
+
 def is_recording_download_complete(
     command: NativeSimpleCommand, *, route: tuple[int, int], request_id: int,
 ) -> bool:

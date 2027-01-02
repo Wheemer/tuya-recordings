@@ -137,9 +137,40 @@ async def test_download_version_comes_from_native_control_reply(caplog):
 
 
 @pytest.mark.asyncio
+async def test_incomplete_download_stop_keeps_transport_open(monkeypatch):
+    playback = session()
+    playback._connected = True
+    playback._control = object()
+    playback._session = None
+    playback._download_route = (100, 8)
+    playback._stream_id = 0x20001
+    playback._task_id = 2
+    playback._playback_started = True
+    playback._ended = asyncio.get_running_loop().create_future()
+    sent = []
+    monkeypatch.setattr(playback, "_send_control", sent.append)
+
+    async def timeout_receive(*_args, **_kwargs):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(playback, "_receive_or_transport_failure", timeout_receive)
+    closed = {"value": False}
+
+    async def fail_close():
+        closed["value"] = True
+
+    monkeypatch.setattr(playback, "close", fail_close)
+    await playback.stop()
+    assert sent
+    assert closed["value"] is False
+    assert playback._download_route is None
+    assert playback._playback_started is False
+    assert playback._connected is True
+
 @pytest.mark.parametrize("route", [(11, 0), (100, 8), (100, 16)])
 @pytest.mark.parametrize("size", [12, 44])
 @pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.asyncio
 async def test_download_reply_records_setup_and_fails_explicit_rejection(route, size, rejected):
     playback = session()
     playback._ended = asyncio.get_running_loop().create_future()
