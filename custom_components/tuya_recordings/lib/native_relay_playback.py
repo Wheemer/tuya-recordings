@@ -1862,35 +1862,42 @@ class NativeRelayPlaybackSession:
         route = self._download_route
         stream_id = self._stream_id
         task_id = stream_id >> 16 if stream_id is not None else None
-        if self._session is not None:
-            self._session.conversation(3).set_message_handler(None)
-        if wait and route is not None and route[0] == 100 and task_id is not None:
-            request_id = playback_stream_id(
-                task_id=task_id,
-                request_id=self._allocate_request_id(),
-            )
-            self._send_control(
-                encode_recording_download_stop(request_id=request_id, task_id=task_id)
-            )
-            if stream_id is not None:
-                with suppress(asyncio.TimeoutError, NativeRelayPlaybackError):
-                    async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
-                        await self._receive_or_transport_failure(
-                            self._control_messages,
-                            lambda command: (
-                                (command.high_command, command.low_command) == route
-                                and command.request_id >> 16 == stream_id >> 16
-                            ),
-                            stream_id,
-                        )
-        self._download_parser = None
-        self._download_channel = None
-        self._download_route = None
-        self._download_ready = asyncio.Event()
-        self._playback_started = False
-        self._stream_id = None
-        self._playback_complete = asyncio.Event()
-        self._media_frames = _PayloadQueue(_MEDIA_QUEUE_LIMIT, _MEDIA_QUEUE_BYTES)
+        try:
+            if self._session is not None:
+                self._session.conversation(3).set_message_handler(None)
+            if wait and route is not None and route[0] == 100 and task_id is not None:
+                request_id = playback_stream_id(
+                    task_id=task_id,
+                    request_id=self._allocate_request_id(),
+                )
+                self._send_control(
+                    encode_recording_download_stop(request_id=request_id, task_id=task_id)
+                )
+                if stream_id is not None:
+                    with suppress(asyncio.TimeoutError, NativeRelayPlaybackError):
+                        async with asyncio.timeout(_CONTROL_RESPONSE_TIMEOUT_SECONDS):
+                            await self._receive_or_transport_failure(
+                                self._control_messages,
+                                lambda command: (
+                                    (command.high_command, command.low_command) == route
+                                    and command.request_id >> 16 == stream_id >> 16
+                                ),
+                                stream_id,
+                            )
+        finally:
+            # The runtime bounds stop() below the control-response timeout
+            # above, so this wait can be cancelled from outside (issue #141).
+            # The download state must still be cleared, or the SD-playback
+            # fallback fails with "Playback already started" on a session
+            # that is otherwise still open.
+            self._download_parser = None
+            self._download_channel = None
+            self._download_route = None
+            self._download_ready = asyncio.Event()
+            self._playback_started = False
+            self._stream_id = None
+            self._playback_complete = asyncio.Event()
+            self._media_frames = _PayloadQueue(_MEDIA_QUEUE_LIMIT, _MEDIA_QUEUE_BYTES)
 
     async def stop(self) -> None:
         """Stop active SD playback using the native SDK's ordered commands."""

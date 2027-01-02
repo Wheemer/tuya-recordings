@@ -167,6 +167,40 @@ async def test_incomplete_download_stop_keeps_transport_open(monkeypatch):
     assert playback._playback_started is False
     assert playback._connected is True
 
+
+@pytest.mark.asyncio
+async def test_cancelled_download_stop_clears_state_for_sd_playback_fallback(monkeypatch):
+    """Issue #141: runtime cancels stop() before the stop reply arrives.
+
+    The runtime bounds playback.stop() at 5s while the download-stop wait
+    allows 8s for a reply. Cancellation must not leave _playback_started
+    set, or the SD-playback fallback raises "Playback already started".
+    """
+    playback = session()
+    playback._connected = True
+    playback._control = object()
+    playback._session = None
+    playback._download_route = (100, 8)
+    playback._stream_id = 0x20001
+    playback._task_id = 2
+    playback._playback_started = True
+    playback._ended = asyncio.get_running_loop().create_future()
+    sent = []
+    monkeypatch.setattr(playback, "_send_control", sent.append)
+
+    async def hanging_receive(*_args, **_kwargs):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(playback, "_receive_or_transport_failure", hanging_receive)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(playback.stop(), timeout=0.05)
+    assert sent
+    assert playback._download_route is None
+    assert playback._stream_id is None
+    assert playback._playback_started is False
+    assert playback._connected is True
+
+
 @pytest.mark.parametrize("route", [(11, 0), (100, 8), (100, 16)])
 @pytest.mark.parametrize("size", [12, 44])
 @pytest.mark.parametrize("rejected", [False, True])
