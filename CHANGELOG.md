@@ -3,6 +3,13 @@
 ## Tuya Recordings v0.4.24 (2027-01-02)
 
 - Fix Media Sync when a dedicated download fails partway through: cancel the stuck download without dropping the camera session, then retry the clip with standard SD playback.
+
+## Tuya Recordings v0.4.24-1 pre-release (2027-01-02)
+
+- Fix Media Sync when a dedicated download fails partway through: cancel the stuck download without dropping the camera session, then retry the clip with standard SD playback.
+
+## Tuya Recordings v0.4.24 pre-release (2027-01-01)
+
 - Fall back to SD playback when dedicated download stalls or times out, so recordings can still sync on cameras that never complete the fast download path.
 - Add camera pause configuration and hide the timeline panel while paused.
 - Fix native download KCP transport-control routing on the shared relay session.
