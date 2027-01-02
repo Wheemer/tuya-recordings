@@ -1,6 +1,6 @@
 # Changelog
 
-## Tuya Recordings v0.4.25-1 pre-release (2027-01-02)
+## Tuya Recordings v0.4.25-1 (2027-01-02)
 
 - Fix Media Sync fallback failing with "Playback already started" after a dedicated download stalls, by clearing the cancelled download state before retrying the clip through standard SD playback.
 
